@@ -1,0 +1,17 @@
+[package]
+name = "unheld"
+description = "Finds slow calls made while something meant to be held briefly is held."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rayon = "1.12"
+# Ruff's internal crates: any release may change their API.
+ruff_python_ast = "=0.0.25"
+ruff_python_parser = "=0.0.25"
+ruff_text_size = "=0.0.25"
+rustc-hash = "2.1"
+smallvec = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }

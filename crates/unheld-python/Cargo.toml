@@ -1,0 +1,15 @@
+[package]
+name = "unheld-python"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "_unheld"
+crate-type = ["cdylib"]
+
+[dependencies]
+mimalloc = { version = "0.1", default-features = false }
+pyo3 = { version = "0.30", features = ["abi3-py311", "extension-module"] }
+unheld = { path = "../unheld" }
