@@ -36,70 +36,78 @@ pip install unheld
 
 ## Usage
 
+Say what is held, and what must not be called while it is:
+
 ```python
+# check.py
+import sys
 from pathlib import Path
 
 import unheld
 
-SESSION = unheld.Held(
-    "database session",
-    opened_by=("*_session",),  # async with db.write_session():
-    passed_as=("session", "orm.Session"),  # a parameter's name, or its annotation
+rule = unheld.Rule(
+    "no-request-in-a-transaction",
+    held=unheld.Held("transaction", opened_by=("*_session",)),
+    forbids=unheld.HTTP,
 )
 
-RULE = unheld.Rule(
-    "no-slow-call-in-a-session",
-    held=SESSION,
-    forbids=("StripeClient", "*ServiceStub", "app.store.write", *unheld.HTTP),
-    fix="Close the session, make the call, then write in a new session.",
-    exceptions={"app.legacy.sync": "moves to the outbox next quarter"},
-)
-
-report = unheld.check(Path("src").rglob("*.py"), root="src", rules=[RULE])
-for finding in report.findings:
-    print(finding)
+report = unheld.check(Path("src").rglob("*.py"), root="src", rules=[rule])
+print(*report.findings, sep="\n")
+sys.exit(not report.ok)
 ```
 
-```
-src/app/billing.py:41: Billing.cancel calls self._sync -> Billing._sync -> StripeClient.update in the database session held from line 39
+Given this code:
+
+```python
+# src/billing.py
+import httpx
+
+
+async def cancel(db, order):
+    async with db.write_session() as session:
+        await session.delete(order)
+        await notify(order)
+
+
+async def notify(order):
+    async with httpx.AsyncClient() as client:
+        await client.post("https://example.com/cancelled", json=order.id)
 ```
 
-## What `forbids` can name
+`python check.py` prints the call and the path to the request:
 
-| Written | Forbids |
+```
+src/billing.py:8: cancel calls notify -> notify -> client.post in the transaction held from line 6
+```
+
+### What a rule forbids
+
+| `forbids` | Forbids |
 | --- | --- |
-| `StripeClient`, an ordinary class in the code | its async methods, and its subclasses' |
-| `Billing`, a class in the code with abstract methods | its abstract async methods |
-| `AsyncWorkOSClient`, a class from elsewhere | every call through it |
-| `*ServiceStub` | every call through a class whose name ends so |
+| `*unheld.HTTP` | requests made with aiohttp, httpx, httpx2 or requests |
+| `httpx.get`, `app.store.write` | that function |
 | `Client.sign` | that method |
-| `app.store.write`, `httpx.get` | that function |
+| `Mailer`, a class in your code | its async methods and its subclasses' |
+| `Payments`, an abstract class in your code | its abstract async methods |
+| `AsyncStripe`, a class from a library | every call through it |
+| `*ServiceStub` | every call through a class whose name ends so |
 
-`unheld.HTTP` names the requests of aiohttp, httpx, httpx2 and requests.
+### Options
 
-## What it cannot see
+- `Held(passed_as=("session", "orm.Session"))` also covers functions handed the held thing,
+  by an unannotated parameter's name or by its annotation.
+- `Rule(exceptions={"app.legacy.sync": "why"})` allows a function to break the rule. An
+  exception that is no longer needed is reported.
 
-- A value whose type it cannot tell: an element of a container, or what a function returns.
-- A thing held other than by `async with` or as a parameter.
-- Code outside `paths`.
+## Limitations
 
-A class is known by its name alone, so two classes with one name are read as one. A class from
-elsewhere that is misspelled is not reported, since nothing says it should exist.
+unheld does not see:
 
-## Building from source
+- a value whose type it cannot tell, such as an element of a container
+- a thing held other than by `async with` or as a parameter
+- code outside the paths it is given
 
-Building needs a Rust toolchain. `uv sync` builds the extension with [maturin](https://www.maturin.rs/) and rebuilds it when
-files under `crates/` change.
-
-```bash
-uv sync
-uv run pytest
-uv run pre-commit run --all-files
-```
-
-`crates/unheld` is the checker, `crates/unheld-python` its binding, and `python/unheld` the
-public interface. The Ruff parser crates are pinned exactly, as any of their releases may
-change their API.
+It knows a class by its name alone, so two classes with one name are read as one.
 
 ## License
 
