@@ -1,5 +1,5 @@
 [![CI](https://github.com/Hunterlige/unheld/actions/workflows/ci.yml/badge.svg)](https://github.com/Hunterlige/unheld/actions/workflows/ci.yml)
-[![PyPI](https://badge.fury.io/py/unheld.svg)](https://pypi.org/project/unheld/)
+[![PyPI](https://img.shields.io/pypi/v/unheld?cacheSeconds=3600)](https://pypi.org/project/unheld/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Python versions](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue)](https://pypi.org/project/unheld/)
 
