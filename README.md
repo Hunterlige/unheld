@@ -84,19 +84,19 @@ src/billing.py:8: cancel calls notify -> notify -> client.post in the transactio
 
 | `forbids` | Forbids |
 | --- | --- |
-| `*unheld.HTTP` | requests made with aiohttp, httpx, httpx2 or requests |
-| `httpx.get`, `app.store.write` | that function |
-| `Client.sign` | that method |
+| `asyncio.sleep`, `app.images.resize` | that function |
+| `Cache.refresh` | that method |
 | `Mailer`, a class in your code | its async methods and its subclasses' |
-| `Payments`, an abstract class in your code | its abstract async methods |
-| `AsyncStripe`, a class from a library | every call through it |
-| `*ServiceStub` | every call through a class whose name ends so |
+| `Storage`, an abstract class in your code | its abstract async methods |
+| `Redis`, a class from a library | every call through it |
+| `*Client` | every call through a class whose name ends in `Client` |
+| `*unheld.HTTP` | requests made with aiohttp, httpx, httpx2 or requests |
 
 ### Options
 
-- `Held(passed_as=("session", "orm.Session"))` also covers functions handed the held thing,
+- `Held(passed_as=("session", "AsyncSession"))` also covers functions handed the held thing,
   by an unannotated parameter's name or by its annotation.
-- `Rule(exceptions={"app.legacy.sync": "why"})` allows a function to break the rule. An
+- `Rule(exceptions={"app.legacy.import_orders": "why"})` allows a function to break the rule. An
   exception that is no longer needed is reported.
 
 ## Limitations

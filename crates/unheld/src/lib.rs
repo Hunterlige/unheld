@@ -6,9 +6,9 @@
 //! let rule = Rule {
 //!     held: Held {
 //!         opened_by: vec!["*_session".into()],
-//!         passed_as: vec!["session".into(), "orm.Session".into()],
+//!         passed_as: vec!["session".into(), "AsyncSession".into()],
 //!     },
-//!     forbids: vec!["StripeClient".into(), "httpx.get".into()],
+//!     forbids: vec!["Mailer".into(), "httpx.get".into()],
 //!     exceptions: vec![],
 //! };
 //! let report = check("src".as_ref(), &["src/app.py".into()], &[rule])?;

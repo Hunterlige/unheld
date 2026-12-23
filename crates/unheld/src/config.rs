@@ -10,7 +10,7 @@ pub struct Held {
     /// Names of calls whose `async with` holds it, such as `*_session`.
     pub opened_by: Vec<String>,
     /// How a function is handed it: the name of an unannotated parameter (`session`), or an
-    /// annotation as written (`orm.Session`).
+    /// annotation as written (`AsyncSession`).
     pub passed_as: Vec<String>,
 }
 
@@ -18,8 +18,8 @@ pub struct Held {
 #[derive(Clone, Debug, Default)]
 pub struct Rule {
     pub held: Held,
-    /// Classes (`StripeClient`, `*ServiceStub`), methods (`Client.sign`) and functions
-    /// (`httpx.get`, `app.store.write`).
+    /// Classes (`Mailer`, `*Client`), methods (`Cache.refresh`) and functions
+    /// (`asyncio.sleep`, `app.images.resize`).
     pub forbids: Vec<String>,
     /// Functions, as `package.module.qualname`, that are let break the rule.
     pub exceptions: Vec<String>,

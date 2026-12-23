@@ -51,7 +51,7 @@ class Held:
     """Names of the calls whose `async with` holds it, such as `*_session`."""
     passed_as: tuple[str, ...] = ()
     """How a function is handed it: the name of an unannotated parameter (`session`), or an
-    annotation as the source writes it (`orm.Session`)."""
+    annotation as the source writes it (`AsyncSession`)."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -61,8 +61,8 @@ class Rule:
     id: str
     held: Held
     forbids: tuple[str, ...]
-    """Classes (`StripeClient`, `*ServiceStub`), methods (`Client.sign`) and functions
-    (`httpx.get`, `app.store.write`).
+    """Classes (`Mailer`, `*Client`), methods (`Cache.refresh`) and functions
+    (`asyncio.sleep`, `app.images.resize`).
 
     What a class forbids follows from the code. An abstract class forbids its abstract async
     methods, another class in the code its async methods and its subclasses', and a class

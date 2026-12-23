@@ -10,7 +10,7 @@ SESSION = unheld.Held(
 RULE = unheld.Rule(
     "no-slow-call",
     held=SESSION,
-    forbids=("Mailer", "Payments", "*ServiceStub", "Signer.sign", "app.store.write")
+    forbids=("Mailer", "Payments", "*ApiClient", "Signer.sign", "app.store.write")
     + unheld.HTTP,
 )
 MAILER = """
@@ -111,8 +111,8 @@ async def f(session, payments: Payments):
         pytest.param(
             """
 async def f(session, channel):
-    stub = pb.UserServiceStub(channel)
-    await stub.GetUser()
+    users = api.UserApiClient(channel)
+    await users.GetUser()
 """,
             id="through a class from elsewhere",
         ),
@@ -120,10 +120,10 @@ async def f(session, channel):
             """
 class Users:
     def __init__(self, channel):
-        self._stub = pb.UserServiceStub(channel)
+        self._users = api.UserApiClient(channel)
 
     async def f(self, session):
-        await self._stub.GetUser()
+        await self._users.GetUser()
 """,
             id="through an attribute built in the class",
         ),
@@ -231,16 +231,16 @@ def test_an_untyped_attribute_takes_its_type_from_other_classes_unless_its_own_s
 ):
     clients = """
 class Clients:
-    stub: pb.UserServiceStub
+    users: api.UserApiClient
 """
     app = """
 class Users:
     {body}
     async def f(self, session):
-        await self.stub.GetUser()
+        await self.users.GetUser()
 """
     assert not report(app.format(body=""), clients=clients).ok
-    set_here = "def __init__(self, x): self.stub = make(x)"
+    set_here = "def __init__(self, x): self.users = make(x)"
     assert report(app.format(body=set_here), clients=clients).ok
 
 
