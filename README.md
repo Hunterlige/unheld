@@ -1,6 +1,7 @@
 [![CI](https://github.com/Hunterlige/unheld/actions/workflows/ci.yml/badge.svg)](https://github.com/Hunterlige/unheld/actions/workflows/ci.yml)
+[![PyPI](https://badge.fury.io/py/unheld.svg)](https://pypi.org/project/unheld/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Python versions](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue)](pyproject.toml)
+[![Python versions](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue)](https://pypi.org/project/unheld/)
 
 # unheld
 
@@ -11,7 +12,7 @@ through functions, methods and imports to the one that breaks them.
 - ⚡️ Checks Home Assistant's 11,206 files in 0.36 s, 11x faster than Python parses them
 - 🔎 Finds calls made indirectly, and prints the path to each
 - 🧩 Rules for anything held by `async with`: transactions, locks, timeouts
-- 🪶 A Rust core with no Python dependencies
+- 🪶 A Rust core, installable via pip, with no Python dependencies
 - 🐍 Python 3.11 to 3.15
 - 🧵 Reads files in parallel, without running them
 
@@ -29,10 +30,8 @@ through functions, methods and imports to the one that breaks them.
 
 ## Install
 
-unheld is not on PyPI yet. Installing it from source needs a Rust toolchain:
-
 ```bash
-pip install git+https://github.com/Hunterlige/unheld
+pip install unheld
 ```
 
 ## Usage
@@ -89,7 +88,7 @@ elsewhere that is misspelled is not reported, since nothing says it should exist
 
 ## Building from source
 
-`uv sync` builds the extension with [maturin](https://www.maturin.rs/) and rebuilds it when
+Building needs a Rust toolchain. `uv sync` builds the extension with [maturin](https://www.maturin.rs/) and rebuilds it when
 files under `crates/` change.
 
 ```bash
