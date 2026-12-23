@@ -327,3 +327,26 @@ async def f(db, mailer: Mailer):
     paths = sorted(tmp_path.rglob("*.py"))
     [found] = unheld.check(paths, root=tmp_path, rules=[RULE, lock]).findings
     assert found.rule is lock
+
+
+def test_a_type_argument_of_a_base_is_not_a_base(report):
+    app = """
+class Parcel(Box[Mailer]):
+    async def send(self, to): ...
+
+async def f(session, parcel: Parcel):
+    await parcel.send("a")
+"""
+    assert report(app).ok
+
+
+@pytest.mark.parametrize("base", ["Boxed[int]", "mailer.Boxed[int]"])
+def test_a_generic_base_is_followed(report, base: str):
+    app = f"""
+class Loud({base}): ...
+
+async def f(session, loud: Loud):
+    await loud.send("a")
+"""
+    boxed = "class Boxed[T](Mailer): ..."
+    assert only(report(app, boxed=boxed)).call == "loud.send"

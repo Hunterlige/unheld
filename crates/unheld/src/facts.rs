@@ -234,7 +234,8 @@ impl Extractor<'_> {
         let start = self.facts.types.len() as u32;
         let mut names = TypeNames { config: self.config, facts: &mut self.facts };
         for base in class.arguments.iter().flat_map(|arguments| &arguments.args) {
-            names.visit_expr(base);
+            // `Box` alone is a base in `class Parcel(Box[Mailer])`.
+            names.visit_expr(base.as_subscript_expr().map_or(base, |generic| &generic.value));
         }
         let bases = Types { start, end: self.facts.types.len() as u32 };
         self.facts.classes.push((name_sym, bases));
