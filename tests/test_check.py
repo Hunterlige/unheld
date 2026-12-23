@@ -2,7 +2,6 @@ import dataclasses
 from pathlib import Path
 
 import pytest
-
 import unheld
 
 SESSION = unheld.Held(
@@ -53,7 +52,9 @@ def report(tmp_path: Path):
         for name, source in files.items():
             (tmp_path / name).parent.mkdir(exist_ok=True)
             (tmp_path / name).write_text(source)
-        return unheld.check([tmp_path / name for name in files], root=tmp_path, rules=[rule])
+        return unheld.check(
+            [tmp_path / name for name in files], root=tmp_path, rules=[rule]
+        )
 
     return check
 
@@ -225,7 +226,9 @@ def test_other_calls_pass(report, app: str):
     assert report(app).ok
 
 
-def test_an_untyped_attribute_takes_its_type_from_other_classes_unless_its_own_sets_it(report):
+def test_an_untyped_attribute_takes_its_type_from_other_classes_unless_its_own_sets_it(
+    report,
+):
     clients = """
 class Clients:
     stub: pb.UserServiceStub
@@ -280,14 +283,18 @@ async def g(session):
     await f(session, None)
 """
     assert len(report(app).findings) == 2
-    assert report(app, rule=dataclasses.replace(RULE, exceptions={"app.main.f": "why"})).ok
+    assert report(
+        app, rule=dataclasses.replace(RULE, exceptions={"app.main.f": "why"})
+    ).ok
 
 
 @pytest.mark.parametrize(
     ("app", "is_defined"),
     [("async def f(session): ...", True), ("async def other(): ...", False)],
 )
-def test_an_exception_with_nothing_to_except_is_found(report, app: str, is_defined: bool):
+def test_an_exception_with_nothing_to_except_is_found(
+    report, app: str, is_defined: bool
+):
     rule = dataclasses.replace(RULE, exceptions={"app.main.f": "why"})
     assert report(app, rule=rule).findings == (
         unheld.StaleException(rule, "app.main.f", is_defined),
@@ -300,7 +307,9 @@ def test_a_name_the_code_does_not_define_is_found(report, name: str):
     assert report("", rule=rule).findings == (unheld.UnknownName(rule, name),)
 
 
-@pytest.mark.parametrize("name", ["", "*", "a*b", "httpx", "pkg.Client", "pkg.Client.send"])
+@pytest.mark.parametrize(
+    "name", ["", "*", "a*b", "httpx", "pkg.Client", "pkg.Client.send"]
+)
 def test_a_name_that_cannot_be_matched_is_refused(report, name: str):
     with pytest.raises(ValueError):
         report("", rule=dataclasses.replace(RULE, forbids=(name,)))

@@ -159,14 +159,21 @@ def check(
         root,
         list(paths),
         [
-            (rule.held.opened_by, rule.held.passed_as, rule.forbids, tuple(rule.exceptions))
+            (
+                rule.held.opened_by,
+                rule.held.passed_as,
+                rule.forbids,
+                tuple(rule.exceptions),
+            )
             for rule in rules
         ],
     )
     return Report(
         findings=(
             *(
-                Violation(rules[rule], path, line, function, call, held_from, tuple(via))
+                Violation(
+                    rules[rule], path, line, function, call, held_from, tuple(via)
+                )
                 for rule, path, line, function, call, held_from, via in violations
             ),
             *(

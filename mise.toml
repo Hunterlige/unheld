@@ -1,0 +1,10 @@
+[tools]
+python = "3.14"
+uv = "latest"
+hyperfine = "latest"
+
+[settings]
+python.uv_venv_auto = true
+
+[tasks.lint]
+run = "uv run pre-commit run --all-files"

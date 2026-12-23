@@ -4,6 +4,8 @@ description = "Finds slow calls made while something meant to be held briefly is
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [dependencies]
