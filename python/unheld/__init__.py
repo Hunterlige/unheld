@@ -48,7 +48,8 @@ class Held:
 
     name: str
     opened_by: tuple[str, ...] = ()
-    """Names of the calls whose `async with` holds it, such as `*_session`."""
+    """Names of what a `with` or `async with` opens to hold it: `*_session` for
+    `db.write_session()`, `*lock` for `self.lock`."""
     passed_as: tuple[str, ...] = ()
     """How a function is handed it: the name of an unannotated parameter (`session`), or an
     annotation as the source writes it (`AsyncSession`)."""

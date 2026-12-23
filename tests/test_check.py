@@ -338,6 +338,51 @@ async def f(db, mailer: Mailer):
     assert found.rule is lock
 
 
+@pytest.mark.parametrize(
+    "opened",
+    [
+        "async with db.row_lock()",
+        "async with self.lock",
+        "async with lock",
+        "with db.row_lock()",
+        "with self.lock",
+        "with open(path), self.lock as held",
+    ],
+)
+def test_a_block_holds_what_it_opens(report, opened: str):
+    lock = unheld.Rule("lock", unheld.Held("lock", opened_by=("*lock",)), unheld.HTTP)
+    app = f"""
+import requests
+
+class Service:
+    async def f(self, db, lock, path):
+        {opened}:
+            self.fetch()
+        self.fetch()
+
+    def fetch(self):
+        requests.get("a")
+"""
+    found = only(report(app, rule=lock))
+    assert (found.line, found.held_from, found.via) == (
+        7,
+        6,
+        ("Service.fetch", "requests.get"),
+    )
+
+
+def test_a_block_that_opens_something_else_holds_nothing(report):
+    lock = unheld.Rule("lock", unheld.Held("lock", opened_by=("*lock",)), unheld.HTTP)
+    app = """
+import requests
+
+def f(lock):
+    with lock.reader, open("a"), lock[0]:
+        requests.get("a")
+"""
+    assert report(app, rule=lock).ok
+
+
 def test_a_type_argument_of_a_base_is_not_a_base(report):
     app = """
 class Parcel(Box[Mailer]):

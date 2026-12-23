@@ -7,7 +7,8 @@ use crate::sym::{Sym, sym};
 /// Something a block or a function holds until it ends.
 #[derive(Clone, Debug, Default)]
 pub struct Held {
-    /// Names of calls whose `async with` holds it, such as `*_session`.
+    /// Names of what a `with` or `async with` opens to hold it: `*_session` for
+    /// `db.write_session()`, `*lock` for `self.lock`.
     pub opened_by: Vec<String>,
     /// How a function is handed it: the name of an unannotated parameter (`session`), or an
     /// annotation as written (`AsyncSession`).

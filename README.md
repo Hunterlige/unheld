@@ -11,7 +11,7 @@ through functions, methods and imports to the one that breaks them.
 
 - ⚡️ Checks Home Assistant's 11,206 files in 0.36 s, 11x faster than Python parses them
 - 🔎 Finds calls made indirectly, and prints the path to each
-- 🧩 Rules for anything held by `async with`: transactions, locks, timeouts
+- 🧩 Rules for anything held by `with` or `async with`: transactions, locks, timeouts
 - 🪶 A Rust core, installable via pip, with no Python dependencies
 - 🐍 Python 3.11 to 3.15
 - 🧵 Reads files in parallel, without running them
@@ -80,6 +80,11 @@ async def notify(order):
 src/billing.py:8: cancel calls notify -> notify -> client.post in the transaction held from line 6
 ```
 
+### What is held
+
+`opened_by` names what a `with` or `async with` opens, whether or not it is called.
+`*_session` matches `db.write_session()`, and `*lock` matches `self.lock`.
+
 ### What a rule forbids
 
 | `forbids` | Forbids |
@@ -91,6 +96,8 @@ src/billing.py:8: cancel calls notify -> notify -> client.post in the transactio
 | `Redis`, a class from a library | every call through it |
 | `*Client` | every call through a class whose name ends in `Client` |
 | `*unheld.HTTP` | requests made with aiohttp, httpx, httpx2 or requests |
+
+A class in your code forbids only async methods. Name any other method, as in `Mailer.send`.
 
 ### Options
 
@@ -104,7 +111,7 @@ src/billing.py:8: cancel calls notify -> notify -> client.post in the transactio
 unheld does not see:
 
 - a value whose type it cannot tell, such as an element of a container
-- a thing held other than by `async with` or as a parameter
+- a thing held without a `with` block, such as by `lock.acquire()` or a decorator
 
 It knows a class by its name alone, so two classes with one name are read as one.
 

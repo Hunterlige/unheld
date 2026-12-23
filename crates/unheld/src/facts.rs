@@ -50,7 +50,7 @@ pub(crate) enum Local {
     Built(Sym, Sym),
 }
 
-/// An `async with` that holds something.
+/// A `with` or `async with` that holds something.
 #[derive(Debug)]
 pub(crate) struct Hold {
     pub mask: Mask,
@@ -433,12 +433,18 @@ impl Extractor<'_> {
 }
 
 fn called_name(expr: &Expr) -> Option<&str> {
+    expr.as_call_expr().and_then(|call| last_name(&call.func))
+}
+
+/// What a `with` item opens: `write_session` in `db.write_session()`, `lock` in `self.lock`.
+fn opened_name(expr: &Expr) -> Option<&str> {
+    called_name(expr).or_else(|| last_name(expr))
+}
+
+fn last_name(expr: &Expr) -> Option<&str> {
     match expr {
-        Expr::Call(call) => match &*call.func {
-            Expr::Name(name) => Some(name.id.as_str()),
-            Expr::Attribute(attribute) => Some(attribute.attr.as_str()),
-            _ => None,
-        },
+        Expr::Name(name) => Some(name.id.as_str()),
+        Expr::Attribute(attribute) => Some(attribute.attr.as_str()),
         _ => None,
     }
 }
@@ -502,18 +508,20 @@ impl<'a> Visitor<'a> for Extractor<'_> {
             Stmt::With(with) => {
                 let mut mask = 0;
                 for item in &with.items {
-                    if let Some(called) = called_name(&item.context_expr) {
-                        mask |= self.config.openers.mask(called, sym(called));
-                        if let Some(Expr::Name(name)) = item.optional_vars.as_deref() {
-                            let built = self.class_name(called);
-                            self.local(Local::Built(sym(name.id.as_str()), built));
-                        }
+                    if let Some(opened) = opened_name(&item.context_expr) {
+                        mask |= self.config.openers.mask(opened, sym(opened));
+                    }
+                    if let (Some(called), Some(Expr::Name(name))) =
+                        (called_name(&item.context_expr), item.optional_vars.as_deref())
+                    {
+                        let built = self.class_name(called);
+                        self.local(Local::Built(sym(name.id.as_str()), built));
                     }
                     self.visit_with_item(item);
                 }
                 let start = self.facts.refs.len() as u32;
                 self.visit_body(&with.body);
-                if let (true, true, Some(current)) = (with.is_async, mask != 0, self.current) {
+                if let (true, Some(current)) = (mask != 0, self.current) {
                     let refs = (start, self.facts.refs.len() as u32);
                     let at = with.range.start().to_u32();
                     self.facts.scopes[current as usize].holds.push(Hold { mask, refs, at });
