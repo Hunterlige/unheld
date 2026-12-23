@@ -97,7 +97,7 @@ class Service:
         self._mailer = mailer
 
     async def f(self, session):
-        later(self._mailer.send)
+        await retry(self._mailer.send)
 """,
             id="referenced through an attribute",
         ),
@@ -224,6 +224,139 @@ async def f(session):
 )
 def test_other_calls_pass(report, app: str):
     assert report(app).ok
+
+
+HANDED_ON = """
+class Service:
+    def __init__(self, mailer: Mailer):
+        self.mailer = mailer
+
+    async def send(self):
+        await self.mailer.send("a")
+
+    def send_now(self):
+        asyncio.run(self.send())
+
+    async def f(self, session, tasks):
+        {body}
+"""
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "await retry(self.send)",
+        "await retry(self.send).within(5)",
+        "return retry(self.send)",
+        "await asyncio.gather(self.send(), self.send())",
+        "send = self.send; await send()",
+        "send = self.send if tasks else None; await send()",
+        "task = asyncio.create_task(self.send()); await task",
+        "self.task = asyncio.create_task(self.send()); await self.task",
+        "task = asyncio.create_task(self.send()); await asyncio.wait_for(task, 5)",
+        "tasks.append(asyncio.create_task(self.send())); await gather(*tasks)",
+        "tasks = [asyncio.create_task(self.send())]; await asyncio.wait(tasks)",
+        "tasks = [self.send() for _ in range(3)]; await asyncio.gather(*tasks)",
+        "async with asyncio.TaskGroup() as group: group.create_task(self.send())",
+        "async with timeout(self.send): pass",
+        "log(await self.send())",
+        "log(self.send_now())",
+    ],
+)
+def test_a_function_handed_to_a_call_that_is_waited_for_runs(report, body: str):
+    assert not report(HANDED_ON.format(body=body)).ok
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "call_later(5, self.send)",
+        "call_later(5, partial(self.send, 1))",
+        "call_later(5, callback=self.send_now)",
+        "asyncio.create_task(self.send())",
+        "self.on_unload(self.bus.listen_once(STOP, self.send))",
+        "self.unsubscribe = call_later(5, self.send)",
+        "self.tasks[1] = asyncio.create_task(self.send())",
+        "timer = call_later(5, self.send); self.cancel = timer.cancel",
+        "tasks.append(asyncio.create_task(self.send()))",
+        "task = asyncio.create_task(self.send()); await self.other(1)",
+        "self.device.on_event = self.send",
+    ],
+)
+def test_a_function_handed_to_a_call_that_is_not_waited_for_does_not(report, body: str):
+    assert report(HANDED_ON.format(body=body)).ok
+
+
+@pytest.mark.parametrize(
+    ("use", "runs"),
+    [
+        ("notify()", True),
+        ("return notify", True),
+        ("for each in [notify]: each()", True),
+        ("bus.listen_once(STOP, notify)", False),
+        ("pass", False),
+    ],
+)
+def test_a_nested_function_runs_only_if_it_is_used(report, use: str, runs: bool):
+    app = f"""
+import requests
+
+def f(session, bus):
+    def notify():
+        requests.get("u")
+
+    {use}
+"""
+    assert report(app).ok is not runs
+
+
+def test_a_function_that_is_not_async_uses_what_its_calls_return(report):
+    app = """
+class Service:
+    def __init__(self, signer: Signer):
+        self.signer = signer
+
+    def f(self, session, pool):
+        signed = pool.map(self.signer.sign, [1])
+        return list(signed)
+"""
+    assert not report(app).ok
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "not x.data.send",
+        "x.data.send.version",
+        "x.data.send == 1",
+        "1 if x.data.send else 2",
+    ],
+)
+def test_reading_a_value_does_not_call_a_method_of_the_same_name(report, body: str):
+    clients = """
+class Clients:
+    data: Mailer
+"""
+    app = f"""
+async def f(session, x):
+    return {body}
+"""
+    assert report(app, clients=clients).ok
+
+
+def test_reading_a_property_runs_it(report):
+    app = """
+import requests
+
+class Service:
+    @property
+    def version(self):
+        return requests.get("u")
+
+    def f(self, session):
+        return not self.version
+"""
+    assert not report(app).ok
 
 
 def test_an_untyped_attribute_takes_its_type_from_other_classes_unless_its_own_sets_it(

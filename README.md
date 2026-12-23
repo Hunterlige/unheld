@@ -99,6 +99,16 @@ src/billing.py:8: cancel calls notify -> notify -> client.post in the transactio
 
 A class in your code forbids only async methods. Name any other method, as in `Mailer.send`.
 
+### What runs while it is held
+
+A function passed to a call counts as run if the call's result is awaited, returned or used.
+It does not if the result is dropped or stored, since it then runs later:
+
+```python
+await retry(self.fetch)  # runs fetch
+self.cancel = call_later(5, self.fetch)  # does not
+```
+
 ### Options
 
 - `Held(passed_as=("session", "AsyncSession"))` also covers functions handed the held thing,
@@ -111,6 +121,7 @@ A class in your code forbids only async methods. Name any other method, as in `M
 unheld does not see:
 
 - a value whose type it cannot tell, such as an element of a container
+- a function run right away by a call whose result is dropped, such as `each(items, self.save)`
 - a thing held without a `with` block, such as by `lock.acquire()` or a decorator
 
 It knows a class by its name alone, so two classes with one name are read as one.

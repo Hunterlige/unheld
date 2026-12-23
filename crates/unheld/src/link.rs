@@ -426,6 +426,14 @@ impl<'t, 'f> Reader<'t, 'f> {
             }
             _ => {}
         }
+        if read.idle {
+            reached.keys.retain(|key| {
+                tree.defined_by[*key as usize].iter().any(|at| {
+                    let scope = tree.scope(*at);
+                    scope.is_property || (read.called && !scope.is_async)
+                })
+            });
+        }
         reached
     }
 
@@ -459,7 +467,7 @@ pub(crate) fn link(files: &[FileFacts], config: &Config, rules: &[Rule]) -> Link
                     let mut edges =
                         Edges { at: At { file: index, scope }, keys: Vec::new(), outside: 0 };
                     let range = reader.file.scopes[scope as usize].refs;
-                    for read in reader.file.refs(range) {
+                    for read in reader.file.refs(scope, range) {
                         let reached = reader.reached(read, scope, &locals);
                         edges.keys.extend_from_slice(&reached.keys);
                         edges.outside |= reached.outside;
@@ -692,7 +700,7 @@ fn check(
             let mut reader = Reader::new(tree, at.file);
             let locals = reader.locals(at.scope);
             for (range, held_at) in held {
-                for read in reader.file.refs(range) {
+                for read in reader.file.refs(at.scope, range) {
                     let reached = reader.reached(read, at.scope, &locals);
                     let through =
                         reached.keys.iter().find(|key| reach[**key as usize] != Reach::No);
@@ -748,8 +756,7 @@ fn path(tree: &Tree<'_>, edges: &[Edges], reach: &[Reach], mut key: Key, bit: Ma
                 let range = tree.scope(at).refs;
                 let call = reader
                     .file
-                    .refs(range)
-                    .iter()
+                    .refs(at.scope, range)
                     .find(|read| reader.reached(read, at.scope, &locals).outside & bit != 0);
                 if let Some(call) = call {
                     let range = (call.start, call.end);

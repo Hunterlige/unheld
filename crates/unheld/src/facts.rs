@@ -1,8 +1,8 @@
 //! What one file says, kept without its syntax tree.
 
-use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use ruff_python_ast::visitor::{Visitor, walk_comprehension, walk_expr, walk_stmt};
 use ruff_python_ast::{
-    Decorator, Expr, ExprContext, Parameters, Stmt, StmtClassDef, StmtFunctionDef,
+    Comprehension, Decorator, Expr, ExprContext, Parameters, Stmt, StmtClassDef, StmtFunctionDef,
 };
 use ruff_text_size::Ranged;
 use rustc_hash::FxHashMap;
@@ -32,10 +32,14 @@ pub(crate) enum Node {
 /// A name or attribute read in a function.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Ref {
+    /// The function that reads it, by scope.
+    pub scope: u32,
     pub node: u32,
     pub start: u32,
     pub end: u32,
     pub called: bool,
+    /// Handed to a call that nothing waits for, or read only for its value.
+    pub idle: bool,
 }
 
 #[derive(Debug)]
@@ -68,10 +72,11 @@ pub(crate) struct Scope {
     pub enclosing: Option<u32>,
     pub is_async: bool,
     pub is_abstract: bool,
+    pub is_property: bool,
     /// The rules whose held thing it is handed.
     pub takes: Mask,
     pub at: u32,
-    /// Everything its body reads, functions defined inside it included.
+    /// Everything read in its body, with what functions defined inside it read.
     pub refs: (u32, u32),
     pub params: Vec<Param>,
     pub locals: Vec<Local>,
@@ -119,8 +124,8 @@ impl FileFacts {
     }
 
     #[inline]
-    pub fn refs(&self, range: (u32, u32)) -> &[Ref] {
-        &self.refs[range.0 as usize..range.1 as usize]
+    pub fn refs(&self, scope: u32, range: (u32, u32)) -> impl Iterator<Item = &Ref> {
+        self.refs[range.0 as usize..range.1 as usize].iter().filter(move |read| read.scope == scope)
     }
 }
 
@@ -139,7 +144,15 @@ pub(crate) fn extract(
         refs: Vec::with_capacity(source_len / 24),
         ..FileFacts::default()
     };
-    let mut extractor = Extractor { config, facts, current: None, inside_function: false };
+    let mut extractor = Extractor {
+        config,
+        facts,
+        current: None,
+        reader: UNKNOWN,
+        inside_function: false,
+        fate: Fate::Used,
+        waits: Waits::default(),
+    };
     extractor.imports(is_package, body);
     extractor.body(body, None, "");
     extractor.facts
@@ -150,7 +163,50 @@ struct Extractor<'c> {
     facts: FileFacts,
     /// The function whose own statements are being read.
     current: Option<u32>,
+    /// The function that runs what is being read.
+    reader: u32,
     inside_function: bool,
+    fate: Fate,
+    waits: Waits,
+}
+
+/// What becomes of the expression being read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fate {
+    Used,
+    /// Nothing waits for it, so what its calls are handed runs later, if at all.
+    Dropped,
+    /// It is itself handed to such a call.
+    Handed,
+}
+
+/// Where a result is kept: a name, or an attribute of `self`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Place {
+    Name(Sym),
+    SelfAttr(Sym),
+}
+
+impl Place {
+    fn of(expr: &Expr) -> Option<Self> {
+        match expr {
+            Expr::Name(name) => Some(Self::Name(sym(name.id.as_str()))),
+            Expr::Attribute(attribute) if is_self(&attribute.value) => {
+                Some(Self::SelfAttr(sym(attribute.attr.as_str())))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What one function waits for.
+#[derive(Debug, Default)]
+struct Waits {
+    /// What it keeps to wait for later, if it does, and the refs that made it.
+    kept: Vec<(Place, (u32, u32))>,
+    on: Vec<Place>,
+    /// Names an `async with` binds, which may wait for what they start, as a task group does.
+    groups: Vec<Sym>,
 }
 
 impl Extractor<'_> {
@@ -290,6 +346,7 @@ impl Extractor<'_> {
             enclosing,
             is_async: function.is_async,
             is_abstract: decorated.is_abstract,
+            is_property: decorated.is_property,
             takes,
             at: function.name.start().to_u32(),
             refs: (0, 0),
@@ -301,12 +358,23 @@ impl Extractor<'_> {
             self.facts.functions.insert(name_sym, index);
         }
         let was_inside = std::mem::replace(&mut self.inside_function, true);
+        let outer_waits = std::mem::take(&mut self.waits);
         self.current = Some(index);
+        let reader = std::mem::replace(&mut self.reader, index);
         let start = self.facts.refs.len() as u32;
         for statement in &function.body {
             self.visit_stmt(statement);
         }
         self.facts.scopes[index as usize].refs = (start, self.facts.refs.len() as u32);
+        let waits = std::mem::replace(&mut self.waits, outer_waits);
+        for (place, (start, end)) in waits.kept {
+            if waits.on.contains(&place) {
+                for read in &mut self.facts.refs[start as usize..end as usize] {
+                    read.idle = false;
+                }
+            }
+        }
+        self.reader = reader;
         self.inside_function = was_inside;
         self.current = current;
     }
@@ -351,7 +419,7 @@ impl Extractor<'_> {
         let (node, is_load, range) = match expr {
             Expr::Name(name) => (Node::Name(sym(name.id.as_str())), name.ctx, name.range()),
             Expr::Attribute(attribute) => {
-                let value = self.expr(&attribute.value);
+                let value = self.value(&attribute.value);
                 (Node::Attr(value, sym(attribute.attr.as_str())), attribute.ctx, attribute.range())
             }
             Expr::Call(call) => {
@@ -366,7 +434,12 @@ impl Extractor<'_> {
                 {
                     read.called = true;
                 }
-                self.visit_arguments(&call.arguments);
+                let fate = match self.fate {
+                    _ if self.waits_itself(&call.func) => Fate::Used,
+                    Fate::Dropped => Fate::Handed,
+                    fate => fate,
+                };
+                self.with_fate(fate, |this| this.visit_arguments(&call.arguments));
                 return match called {
                     Some(name) => {
                         let name_sym = self.class_name(name);
@@ -374,6 +447,27 @@ impl Extractor<'_> {
                     }
                     None => UNKNOWN,
                 };
+            }
+            Expr::Await(awaited) => {
+                self.wait_for(&awaited.value);
+                self.with_fate(Fate::Used, |this| this.visit_expr(&awaited.value));
+                return UNKNOWN;
+            }
+            Expr::UnaryOp(unary) => {
+                self.value(&unary.operand);
+                return UNKNOWN;
+            }
+            Expr::Compare(compare) => {
+                for operand in &compare.operands {
+                    self.value(operand);
+                }
+                return UNKNOWN;
+            }
+            Expr::If(choice) => {
+                self.value(&choice.test);
+                self.visit_expr(&choice.body);
+                self.visit_expr(&choice.orelse);
+                return UNKNOWN;
             }
             _ => {
                 walk_expr(self, expr);
@@ -383,13 +477,91 @@ impl Extractor<'_> {
         let node = self.push(node);
         if is_load == ExprContext::Load {
             self.facts.refs.push(Ref {
+                scope: self.reader,
                 node,
                 start: range.start().to_u32(),
                 end: range.end().to_u32(),
                 called: false,
+                idle: self.fate == Fate::Handed,
             });
         }
         node
+    }
+
+    /// Reads an expression only for its value, which does not run a method it may name.
+    fn value(&mut self, expr: &Expr) -> u32 {
+        let node = self.expr(expr);
+        if matches!(expr, Expr::Attribute(_))
+            && let Some(read) = self.facts.refs.last_mut()
+        {
+            read.idle = true;
+        }
+        node
+    }
+
+    fn with_fate(&mut self, fate: Fate, read: impl FnOnce(&mut Self)) {
+        let before = std::mem::replace(&mut self.fate, fate);
+        read(self);
+        self.fate = before;
+    }
+
+    /// Reads an expression that runs only what is waited for at a place, if there is one.
+    fn unless_waited_for(&mut self, expr: &Expr, fate: Fate, place: Option<Place>) {
+        let start = self.facts.refs.len() as u32;
+        self.with_fate(fate, |this| this.visit_expr(expr));
+        if let Some(place) = place {
+            self.waits.kept.push((place, (start, self.facts.refs.len() as u32)));
+        }
+    }
+
+    /// Whether a call runs what it is handed though nothing waits for the call.
+    fn waits_itself(&self, func: &Expr) -> bool {
+        match func {
+            Expr::Attribute(attribute) => {
+                matches!(attribute.attr.as_str(), "run" | "run_sync" | "run_until_complete")
+                    || matches!(&*attribute.value, Expr::Name(name) if self.waits.groups.contains(&sym(name.id.as_str())))
+            }
+            _ => false,
+        }
+    }
+
+    /// Notes the places an expression that is waited for takes its value from.
+    fn wait_for(&mut self, expr: &Expr) {
+        if let Some(place) = Place::of(expr) {
+            self.waits.on.push(place);
+            return;
+        }
+        match expr {
+            Expr::Call(call) => {
+                self.waits.on.extend(Place::of(&call.func));
+                for argument in &call.arguments.args {
+                    self.wait_for(argument);
+                }
+            }
+            Expr::Starred(starred) => self.wait_for(&starred.value),
+            Expr::List(list) => list.elts.iter().for_each(|item| self.wait_for(item)),
+            Expr::Tuple(tuple) => tuple.elts.iter().for_each(|item| self.wait_for(item)),
+            _ => {}
+        }
+    }
+
+    /// Reads what is assigned, which runs what its calls are handed if it is waited for.
+    fn assigned_value(&mut self, targets: &[Expr], value: &Expr) {
+        let is_async =
+            self.current.is_some_and(|current| self.facts.scopes[current as usize].is_async);
+        match targets {
+            [Expr::Name(_)] if !is_async => self.visit_expr(value),
+            [target @ Expr::Name(_)] => {
+                self.unless_waited_for(value, Fate::Dropped, Place::of(target));
+            }
+            [target @ (Expr::Attribute(_) | Expr::Subscript(_))] => {
+                self.unless_waited_for(value, Fate::Handed, Place::of(target));
+            }
+            _ => self.visit_expr(value),
+        }
+        for target in targets {
+            self.visit_expr(target);
+        }
     }
 
     fn push(&mut self, node: Node) -> u32 {
@@ -404,7 +576,7 @@ impl Extractor<'_> {
     fn assigned(&mut self, target: &Expr, value: &Expr) {
         let Some(current) = self.current else { return };
         let Expr::Attribute(attribute) = target else { return };
-        if !matches!(&*attribute.value, Expr::Name(name) if name.id.as_str() == "self") {
+        if !is_self(&attribute.value) {
             return;
         }
         let scope = &self.facts.scopes[current as usize];
@@ -430,6 +602,10 @@ impl Extractor<'_> {
             self.facts.scopes[current as usize].locals.push(local);
         }
     }
+}
+
+fn is_self(expr: &Expr) -> bool {
+    matches!(expr, Expr::Name(name) if name.id.as_str() == "self")
 }
 
 fn called_name(expr: &Expr) -> Option<&str> {
@@ -463,6 +639,11 @@ impl<'a> Visitor<'a> for Extractor<'_> {
         self.expr(expr);
     }
 
+    fn visit_comprehension(&mut self, comprehension: &'a Comprehension) {
+        self.wait_for(&comprehension.iter);
+        walk_comprehension(self, comprehension);
+    }
+
     fn visit_stmt(&mut self, statement: &'a Stmt) {
         match statement {
             Stmt::FunctionDef(function) if let Some(current) = self.current => {
@@ -480,8 +661,7 @@ impl<'a> Visitor<'a> for Extractor<'_> {
                         let types = self.type_names(Some(&assign.annotation));
                         self.local(Local::Annotated(sym(name.id.as_str()), types));
                     }
-                    Expr::Attribute(attribute) if matches!(&*attribute.value, Expr::Name(name) if name.id.as_str() == "self") =>
-                    {
+                    Expr::Attribute(attribute) if is_self(&attribute.value) => {
                         let scope = &self.facts.scopes[current as usize];
                         if let (true, Some(cls)) = (scope.is_method, scope.cls) {
                             let types = Some(self.type_names(Some(&assign.annotation)));
@@ -491,7 +671,12 @@ impl<'a> Visitor<'a> for Extractor<'_> {
                     }
                     _ => {}
                 }
-                walk_stmt(self, statement);
+                self.visit_annotation(&assign.annotation);
+                let targets = std::slice::from_ref(&*assign.target);
+                match &assign.value {
+                    Some(value) => self.assigned_value(targets, value),
+                    None => self.visit_expr(&assign.target),
+                }
             }
             Stmt::Assign(assign) => {
                 for target in &assign.targets {
@@ -503,7 +688,46 @@ impl<'a> Visitor<'a> for Extractor<'_> {
                     let built = self.class_name(built);
                     self.local(Local::Built(sym(name.id.as_str()), built));
                 }
+                self.assigned_value(&assign.targets, &assign.value);
+            }
+            Stmt::Expr(statement) => {
+                let place = match &*statement.value {
+                    Expr::Call(call) => match &*call.func {
+                        Expr::Attribute(attribute)
+                            if matches!(attribute.attr.as_str(), "add" | "append" | "extend") =>
+                        {
+                            Place::of(&attribute.value)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                self.unless_waited_for(&statement.value, Fate::Dropped, place);
+            }
+            Stmt::Return(returned) => {
+                if let Some(value) = &returned.value {
+                    self.wait_for(value);
+                    self.visit_expr(value);
+                }
+            }
+            Stmt::For(each) => {
+                self.wait_for(&each.iter);
                 walk_stmt(self, statement);
+            }
+            Stmt::If(branch) => {
+                self.value(&branch.test);
+                self.visit_body(&branch.body);
+                for clause in &branch.elif_else_clauses {
+                    if let Some(test) = &clause.test {
+                        self.value(test);
+                    }
+                    self.visit_body(&clause.body);
+                }
+            }
+            Stmt::While(repeated) => {
+                self.value(&repeated.test);
+                self.visit_body(&repeated.body);
+                self.visit_body(&repeated.orelse);
             }
             Stmt::With(with) => {
                 let mut mask = 0;
@@ -516,6 +740,12 @@ impl<'a> Visitor<'a> for Extractor<'_> {
                     {
                         let built = self.class_name(called);
                         self.local(Local::Built(sym(name.id.as_str()), built));
+                    }
+                    self.wait_for(&item.context_expr);
+                    if let (true, Some(Expr::Name(name))) =
+                        (with.is_async, item.optional_vars.as_deref())
+                    {
+                        self.waits.groups.push(sym(name.id.as_str()));
                     }
                     self.visit_with_item(item);
                 }
