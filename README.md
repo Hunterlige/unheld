@@ -105,7 +105,6 @@ unheld does not see:
 
 - a value whose type it cannot tell, such as an element of a container
 - a thing held other than by `async with` or as a parameter
-- code outside the paths it is given
 
 It knows a class by its name alone, so two classes with one name are read as one.
 
