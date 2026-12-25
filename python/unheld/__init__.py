@@ -4,6 +4,8 @@ import collections
 import dataclasses
 import importlib.metadata
 import os
+import site
+import sys
 from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Final
@@ -187,6 +189,10 @@ class Violation:
         )
 
 
+_SHOWN: Final = 8
+"""How many missing packages to name."""
+
+
 def _count(number: int, noun: str) -> str:
     return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
 
@@ -313,6 +319,9 @@ class Report:
     skipped: tuple[SkippedFile, ...]
     coverage: tuple[Coverage, ...]
     """What each rule looked at, in the order of the rules."""
+    missing: tuple[str, ...] = ()
+    """Packages the files import that were not found, and so what is made with them is not
+    known."""
 
     @property
     def findings(self) -> tuple[Violation | Problem, ...]:
@@ -366,6 +375,11 @@ class Report:
         yield from map(str, self.problems)
         yield from map(str, self.skipped)
         yield from map(str, self.coverage)
+        if self.missing:
+            some = ", ".join(self.missing[:_SHOWN])
+            more = len(self.missing) - _SHOWN
+            others = f" and {more} more" if more > 0 else ""
+            yield f"packages not found, and so not followed: {some}{others}"
         yield (
             f"{_count(len(self.violations), 'violation')}, "
             f"{_count(len(self.problems), 'problem')}, "
@@ -378,11 +392,16 @@ def check(
     *,
     root: str | os.PathLike[str] | Iterable[str | os.PathLike[str]],
     rules: Iterable[Rule],
+    packages: Iterable[str | os.PathLike[str]] | None = None,
 ) -> Report:
     """Check Python files against every rule at once.
 
     `paths` are files, or directories to find `.py` files in. `root` is the directory they are
     imported from, or several.
+
+    What the files import from elsewhere is read for its types, and not checked. `packages` are
+    the virtual environments, or the directories such as `site-packages`, to find it in: those of
+    the Python that runs this if not given, and none if empty.
 
     Raises:
         ValueError: a rule cannot mean anything, there is nothing to check, or a path is not in
@@ -397,10 +416,13 @@ def check(
     ]
     if repeated:
         raise ValueError(f"two rules have the id {repeated[0]!r}")
+    if isinstance(packages, str):
+        raise TypeError(f"packages: expected a list of paths, as [{packages!r}]")
     roots = [root] if isinstance(root, str | os.PathLike) else list(root)
-    violations, stale, unknown, wrong_root, skipped, coverage = _unheld.check(
+    violations, stale, unknown, wrong_root, skipped, coverage, missing = _unheld.check(
         roots,
         list(_files(paths)),
+        list(_directories(packages)),
         [
             (
                 rule.id,
@@ -448,7 +470,40 @@ def check(
         ),
         skipped=tuple(SkippedFile(*skip) for skip in skipped),
         coverage=covered,
+        missing=tuple(name for name in missing if name not in _PYTHON),
     )
+
+
+_PYTHON: Final = sys.stdlib_module_names | {"_typeshed"}
+
+
+def _directories(packages: Iterable[str | os.PathLike[str]] | None) -> list[Path]:
+    """The directories that packages are imported from, in order."""
+    if packages is None:
+        found = [Path(path) for path in site.getsitepackages()]
+        if site.ENABLE_USER_SITE:
+            found.append(Path(site.getusersitepackages()))
+    else:
+        found = []
+        for package in map(Path, packages):
+            if not package.is_dir():
+                raise NotADirectoryError(f"packages: no directory {package}")
+            if (package / "pyvenv.cfg").is_file():
+                found.extend(sorted(package.glob("lib/python*/site-packages")))
+                found.extend(package.glob("Lib/site-packages"))
+            else:
+                found.append(package)
+    # A package installed to be edited is where a file says.
+    for directory in tuple(found):
+        for file in sorted(directory.glob("*.pth")):
+            lines = file.read_text(encoding="utf-8", errors="replace").splitlines()
+            named = (directory / line.strip() for line in lines if _is_path(line))
+            found.extend(path for path in named if path.is_dir())
+    return list(dict.fromkeys(found))
+
+
+def _is_path(line: str) -> bool:
+    return bool(line.strip()) and not line.startswith(("#", "import ", "import\t"))
 
 
 def _files(

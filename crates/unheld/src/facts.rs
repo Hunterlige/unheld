@@ -279,6 +279,10 @@ pub(crate) struct FileFacts {
     /// Modules it imports everything from.
     pub stars: Vec<Sym>,
     pub absolute: Vec<Absolute>,
+    /// Modules of other packages it may import, kept if they are looked for.
+    pub imports: Vec<String>,
+    /// Whether it is of an installed package, and so not checked itself.
+    pub is_installed: bool,
     /// The entries of `Config::openers`, `parameters` and `held_types` that something matches.
     pub openers: Matches,
     pub parameters: Matches,
@@ -301,6 +305,7 @@ pub(crate) fn extract(
     config: &Config,
     module_name: String,
     is_package: bool,
+    is_installed: bool,
     body: &[Stmt],
     source_len: usize,
 ) -> FileFacts {
@@ -310,6 +315,7 @@ pub(crate) fn extract(
         module_name,
         nodes: Vec::with_capacity(source_len / 24),
         refs: Vec::with_capacity(source_len / 24),
+        is_installed,
         ..FileFacts::default()
     };
     let mut extractor = Extractor {
@@ -562,6 +568,7 @@ impl Extractor<'_> {
                         None => (top, top),
                     };
                     self.absolute(full);
+                    self.imports(full, None);
                     let origin_path = path(origin);
                     let binding =
                         Binding { origin: origin_path, imported: None, full: origin_path };
@@ -583,8 +590,10 @@ impl Extractor<'_> {
                     (base, source) => format!("{base}.{source}"),
                 };
                 let origin_path = path(&origin);
+                self.imports(&origin, None);
                 for alias in &import.names {
                     let name = alias.name.as_str();
+                    self.imports(&origin, Some(name));
                     if name == "*" {
                         self.facts.stars.push(origin_path);
                         continue;
@@ -631,6 +640,19 @@ impl Extractor<'_> {
         self.facts.bindings.entry(here).or_insert(binding);
         if let Some(names) = &mut self.import_names {
             names.insert(here, full);
+        }
+    }
+
+    /// Keeps the name of a module, or of what may be one in it.
+    fn imports(&mut self, module: &str, name: Option<&str>) {
+        let is_own = || {
+            let top = module.split('.').next().unwrap_or("");
+            !self.facts.is_installed && sym(top) == self.facts.top
+        };
+        let is_module = name.is_none_or(|name| name != "*" && !is_class_name(name));
+        if self.config.reads_packages && is_module && !module.is_empty() && !is_own() {
+            let full = name.map_or_else(|| module.to_owned(), |name| format!("{module}.{name}"));
+            self.facts.imports.push(full);
         }
     }
 

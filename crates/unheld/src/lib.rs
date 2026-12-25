@@ -13,7 +13,8 @@
 //!     forbids: vec!["Mailer".into(), "httpx.get".into()],
 //!     exceptions: vec![],
 //! };
-//! let report = check(&["src".into()], &["src/app.py".into()], &[rule])?;
+//! let packages = [".venv/lib/python3.14/site-packages".into()];
+//! let report = check(&["src".into()], &["src/app.py".into()], &packages, &[rule])?;
 //! # Ok::<(), unheld::Error>(())
 //! ```
 
@@ -21,13 +22,15 @@ mod config;
 mod depth;
 mod facts;
 mod link;
+mod packages;
 mod roots;
 mod sym;
 
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
-use ruff_python_parser::parse_module;
+use ruff_python_ast::ModModule;
+use ruff_python_parser::{ParseError, Parsed, parse_module};
 use rustc_hash::FxHashMap;
 
 use config::Config;
@@ -109,11 +112,21 @@ pub struct Report {
     pub skipped: Vec<SkippedFile>,
     /// What each rule looked at.
     pub coverage: Vec<Coverage>,
+    /// Packages the files import that are not in the directories given, Python's own among them.
+    pub missing: Vec<String>,
 }
 
 /// Checks `paths`, Python files imported from the directories `roots`, against every rule.
-pub fn check(roots: &[PathBuf], paths: &[PathBuf], rules: &[Rule]) -> Result<Report, Error> {
-    let config = Config::new(rules)?;
+///
+/// What they import from elsewhere is looked for in the directories `packages`, for its types alone.
+pub fn check(
+    roots: &[PathBuf],
+    paths: &[PathBuf],
+    packages: &[PathBuf],
+    rules: &[Rule],
+) -> Result<Report, Error> {
+    let mut config = Config::new(rules)?;
+    config.reads_packages = !packages.is_empty();
     if roots.is_empty() {
         return Err(Error::Config("no root to import from".to_owned()));
     }
@@ -124,7 +137,7 @@ pub fn check(roots: &[PathBuf], paths: &[PathBuf], rules: &[Rule]) -> Result<Rep
     let mut paths = paths.to_vec();
     paths.sort_unstable();
     paths.dedup();
-    pool()?.install(|| run(roots, &paths, rules, &config))
+    pool()?.install(|| run(roots, &paths, packages, rules, &config))
 }
 
 /// Threads for one check. Kept ones would be missing in a process forked later, which would wait for
@@ -152,6 +165,7 @@ struct Root {
 fn run(
     roots: &[PathBuf],
     paths: &[PathBuf],
+    packages: &[PathBuf],
     rules: &[Rule],
     config: &Config,
 ) -> Result<Report, Error> {
@@ -195,7 +209,13 @@ fn run(
         WrongRoot { suggested, imports }
     });
 
-    let linked = link::link(&mut files, config, rules);
+    let checked = files.len();
+    let loaded = packages::load(&files, packages, config);
+    report.missing = loaded.missing;
+    files.extend(loaded.files);
+    let linked = link::link(&mut files, checked, config, rules);
+    // Nothing is reported in a package.
+    files.truncate(checked);
     let mut sources = Sources { paths: &file_paths, read: FxHashMap::default() };
     for found in linked.violations {
         let scope = &files[found.file].scopes[found.scope];
@@ -284,21 +304,29 @@ fn read_file(index: usize, path: &Path, roots: &[Root], config: &Config) -> Resu
         })?,
     };
     let (module, is_package) = module_name(&relative);
-    if depth::is_too_deep(&source) {
-        let reason = "nested too deeply".to_owned();
-        return Ok(Read::Skipped(SkippedFile { path: path.to_owned(), line: None, reason }));
-    }
-    Ok(match parse_module(&source) {
+    Ok(match parse(&source) {
         Ok(parsed) => {
-            let facts = extract(config, module, is_package, parsed.suite(), source.len());
+            let facts = extract(config, module, is_package, false, parsed.suite(), source.len());
             Read::Facts(Box::new(facts), index, root)
         }
-        Err(error) => Read::Skipped(SkippedFile {
+        Err(None) => {
+            let reason = "nested too deeply".to_owned();
+            Read::Skipped(SkippedFile { path: path.to_owned(), line: None, reason })
+        }
+        Err(Some(error)) => Read::Skipped(SkippedFile {
             path: path.to_owned(),
             line: Some(Source::new(source).line(error.location.start().to_usize())),
             reason: error.error.to_string(),
         }),
     })
+}
+
+/// Parses a file, unless it is nested too deeply.
+fn parse(source: &str) -> Result<Parsed<ModModule>, Option<ParseError>> {
+    if depth::is_too_deep(source) {
+        return Err(None);
+    }
+    parse_module(source).map_err(Some)
 }
 
 /// The dotted name a file is imported by, and whether it is a package's own file.

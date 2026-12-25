@@ -63,7 +63,10 @@ def report(tmp_path: Path):
             (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
             (tmp_path / name).write_text(source)
         return unheld.check(
-            [tmp_path / name for name in files], root=tmp_path, rules=[rule]
+            [tmp_path / name for name in files],
+            root=tmp_path,
+            rules=[rule],
+            packages=(),
         )
 
     return check

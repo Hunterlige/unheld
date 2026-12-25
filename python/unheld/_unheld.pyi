@@ -5,6 +5,7 @@ from pathlib import Path
 def check(
     roots: Sequence[str | os.PathLike[str]],
     paths: Sequence[str | os.PathLike[str]],
+    packages: Sequence[str | os.PathLike[str]],
     rules: Sequence[
         tuple[
             str,
@@ -22,4 +23,5 @@ def check(
     tuple[Path, int] | None,
     list[tuple[Path, int | None, str]],
     list[tuple[int, int, int, list[str]]],
+    list[str],
 ]: ...

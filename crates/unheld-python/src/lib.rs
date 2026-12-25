@@ -20,6 +20,7 @@ type Report = (
     Option<(PathBuf, usize)>,
     Vec<(PathBuf, Option<usize>, String)>,
     Vec<Coverage>,
+    Vec<String>,
 );
 
 #[pyfunction]
@@ -27,6 +28,7 @@ fn check(
     py: Python<'_>,
     roots: Vec<PathBuf>,
     paths: Vec<PathBuf>,
+    packages: Vec<PathBuf>,
     rules: Vec<RuleArgs>,
 ) -> PyResult<Report> {
     let rules: Vec<_> = rules
@@ -38,11 +40,12 @@ fn check(
             exceptions,
         })
         .collect();
-    let report =
-        py.detach(|| unheld::check(&roots, &paths, &rules)).map_err(|error| match error {
+    let report = py.detach(|| unheld::check(&roots, &paths, &packages, &rules)).map_err(
+        |error| match error {
             unheld::Error::Config(message) => PyValueError::new_err(message),
             unheld::Error::Io(..) => PyOSError::new_err(error.to_string()),
-        })?;
+        },
+    )?;
     Ok((
         report
             .violations
@@ -61,6 +64,7 @@ fn check(
         report.wrong_root.map(|wrong| (wrong.suggested, wrong.imports)),
         report.skipped.into_iter().map(|s| (s.path, s.line, s.reason)).collect(),
         report.coverage.into_iter().map(|c| (c.held, c.calls, c.unresolved, c.unmatched)).collect(),
+        report.missing,
     ))
 }
 

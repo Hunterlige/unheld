@@ -21,6 +21,7 @@ class Config:
     roots: list[Path]
     paths: list[Path]
     baseline: Path | None
+    packages: list[Path] | None
     rules: list[unheld.Rule]
 
 
@@ -94,18 +95,20 @@ def load(path: Path) -> Config:
     if table is None:
         raise ConfigError(f"{path}: no [tool.unheld]")
     where = "tool.unheld"
-    table = _take(table, where, ("root", "rules"), ("paths", "baseline"))
+    table = _take(table, where, ("root", "rules"), ("paths", "packages", "baseline"))
     if isinstance(table["root"], str):
         table = {**table, "root": [table["root"]]}
     if not isinstance(table["rules"], list):
         raise ConfigError(f"{where}: write each rule under [[tool.unheld.rules]]")
     roots = [path.parent / root for root in _strings(table, "root", where)]
     paths = [path.parent / one for one in _strings(table, "paths", where)]
+    packages = [path.parent / one for one in _strings(table, "packages", where)]
     baseline = _string(table, "baseline", where)
     return Config(
         roots=roots,
         paths=paths or roots,
         baseline=path.parent / baseline if baseline else None,
+        packages=packages if "packages" in table else None,
         rules=[
             _rule(rule, f"{where}.rules[{index}]")
             for index, rule in enumerate(table["rules"])
@@ -149,6 +152,7 @@ def _as_json(report: unheld.Report) -> str:
                 }
                 for one in report.coverage
             ],
+            "missing": report.missing,
         },
         indent=2,
     )
@@ -199,7 +203,12 @@ def main(arguments: Sequence[str] | None = None) -> int:
     options = parser.parse_args(arguments)
     try:
         config = load(options.config)
-        report = unheld.check(config.paths, root=config.roots, rules=config.rules)
+        report = unheld.check(
+            config.paths,
+            root=config.roots,
+            rules=config.rules,
+            packages=config.packages,
+        )
         if options.write_baseline:
             if config.baseline is None:
                 raise ConfigError("name a file as `baseline` in [tool.unheld]")

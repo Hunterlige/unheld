@@ -88,3 +88,14 @@ def test_settings_it_cannot_use_are_an_error(
     (project / "pyproject.toml").write_text(CONFIG.replace(old, new))
     assert main([]) == 2
     assert message in capsys.readouterr().err
+
+
+def test_it_reads_the_packages_pyproject_says(project: Path, capsys):
+    (project / "src/app.py").write_text(f"import absent\n{APP}")
+    config = CONFIG.replace("[tool.unheld]", '[tool.unheld]\npackages = ["venv"]')
+    (project / "pyproject.toml").write_text(config)
+    assert main([]) == 2
+    assert "no directory" in capsys.readouterr().err
+    (project / "venv").mkdir()
+    main(["--format", "json"])
+    assert "absent" in json.loads(capsys.readouterr().out)["missing"]

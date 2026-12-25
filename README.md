@@ -151,6 +151,12 @@ A method called on a value may also be the one a subclass overrides it with, unl
 just built. An inherited method runs as the class it was called on: if `Note.delete()` comes from
 `Base` and calls `self.remove()`, that is the one `Note` has, and not `Room`'s.
 
+What the code imports from an installed package is read too, for its types: if `find()` of a package
+is `-> Client`, `find().send()` is a call on a `Client`. Nothing in the package is checked, and what
+its functions do is not followed: name those that are slow in the rule. unheld looks in the
+environment it runs in, or in those that `packages` lists, as `packages=[".venv"]` in Python or
+`pyproject.toml`. An empty list reads none.
+
 An HTTP client is not held while it makes its own requests: `*_session` in `opened_by` does not mean
 `with http_session() as client`, if the rule forbids the requests of what it opens. A name without a
 `*` always counts.
@@ -174,6 +180,8 @@ Thread(target=self.fetch).start()  # does not, unless something joins it
   is not defined, an exception that is no longer needed, or a wrong `root`.
 - `skipped`: the files that do not parse.
 - `coverage`: how much each rule looked at, and which of its names nothing matches.
+- `missing`: the packages the code imports that are not installed. Calls on what they give may not
+  be followed, so run unheld where they are, or it can find less than elsewhere.
 
 `ok` is true if the first three are empty.
 
@@ -195,6 +203,7 @@ It does not see:
 
 - a value whose type it cannot tell, such as an element of a plain `list`, or what a function returns
   if that depends on its arguments; `coverage` counts the calls made on one
+- what a package says of its types in a compiled module, or what it makes while it runs
 - a class that satisfies a `Protocol` without subclassing it
 - files nested more deeply than Python itself allows, which it skips
 - a task that a function starts and returns, such as `return create_task(self.sync())`, if the caller

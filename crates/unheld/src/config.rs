@@ -207,6 +207,8 @@ pub(crate) struct Config {
     /// Class names, to the entries of `forbidden` that name them alone.
     class_names: FxHashMap<Sym, Vec<u32>>,
     class_globs: Vec<(Pattern, Vec<u32>)>,
+    /// Whether what files import is looked for in installed packages.
+    pub reads_packages: bool,
 }
 
 pub(crate) fn is_class_name(name: &str) -> bool {

@@ -266,7 +266,15 @@ pub struct Coverage {
 }
 
 struct Tree<'f> {
+    /// The files that are checked, and then those of installed packages. What a rule says of a
+    /// class out of the tree goes for the classes of those, which are only read for their types.
     files: &'f [FileFacts],
+    /// How many of them are checked.
+    checked: usize,
+    /// The first key of a function of a package.
+    installed_from: Key,
+    /// The classes of packages.
+    installed: FxHashSet<Sym>,
     modules: FxHashMap<Sym, u32>,
     names: ClassNames,
     bases: FxHashMap<Sym, Vec<Sym>>,
@@ -321,6 +329,8 @@ struct Outside {
     owners: FxHashSet<Sym>,
     /// Functions, by module and name.
     functions: FxHashMap<(Sym, Sym), Mask>,
+    /// Functions of installed packages, with the paths rules name them by.
+    installed: FxHashMap<Key, SmallVec<[(Mask, Sym); 1]>>,
 }
 
 impl Outside {
@@ -366,14 +376,14 @@ impl ClassNames {
 }
 
 /// Finds the class each path in the files stands for, and puts its own path in their place.
-fn resolve_classes(files: &mut [FileFacts], config: &Config) -> ClassNames {
+fn resolve_classes(files: &mut [FileFacts], checked: usize, config: &Config) -> ClassNames {
     let mut modules = FxHashMap::default();
     let mut by_name = FxHashMap::<Sym, SmallVec<[Sym; 1]>>::default();
     let mut defined = FxHashSet::default();
     for (index, file) in files.iter().enumerate() {
         modules.insert(file.module, index as u32);
         for class in &file.classes {
-            if defined.insert(class.path) {
+            if defined.insert(class.path) && !file.is_installed {
                 by_name.entry(class.name).or_default().push(class.path);
             }
         }
@@ -388,7 +398,9 @@ fn resolve_classes(files: &mut [FileFacts], config: &Config) -> ClassNames {
             if is_new && !defined.contains(path) {
                 let own = imports.class(*path, known).or_else(|| {
                     // Nothing says which class it is, unless only one has its name.
-                    let is_lost = !known.is_bound || modules.contains_key(&known.parent);
+                    let is_checked = |module: &u32| (*module as usize) < checked;
+                    let is_lost = !file.is_installed
+                        && (!known.is_bound || modules.get(&known.parent).is_some_and(is_checked));
                     match by_name.get(&known.name).filter(|_| is_lost)?.as_slice() {
                         [only] => Some(*only),
                         _ => None,
@@ -505,9 +517,13 @@ fn insert(types: &mut TypeSet, added: impl IntoIterator<Item = Type>) {
 }
 
 impl<'f> Tree<'f> {
-    fn new(files: &'f [FileFacts], names: ClassNames) -> Self {
+    fn new(files: &'f [FileFacts], checked: usize, names: ClassNames) -> Self {
+        let classes = files[checked..].iter().flat_map(|file| &file.classes);
         let mut tree = Tree {
             files,
+            checked,
+            installed_from: NO_KEY,
+            installed: classes.map(|class| class.path).collect(),
             modules: FxHashMap::default(),
             names,
             bases: FxHashMap::default(),
@@ -565,6 +581,9 @@ impl<'f> Tree<'f> {
                     tree.fields.entry(class.path).or_insert(&class.fields);
                 }
             }
+            if index == checked {
+                tree.installed_from = tree.defined_by.len() as Key;
+            }
             tree.define(index as u32, file);
         }
         // Type variables stay as they are until something says what they are given.
@@ -577,7 +596,10 @@ impl<'f> Tree<'f> {
                     tree.self_attrs.entry((attr.cls, attr.attr)).or_default(),
                     types.iter().cloned(),
                 );
-                insert(&mut tree.attrs.entry(attr.attr).or_default().types, types);
+                let anywhere = tree.attrs.entry(attr.attr).or_default();
+                if index < checked {
+                    insert(&mut anywhere.types, types);
+                }
             }
         }
         tree.returns = vec![TypeSet::new(); tree.defined_by.len()];
@@ -972,6 +994,16 @@ impl<'f> Tree<'f> {
         self.outside.classes.contains_key(&class) || self.outside.owners.contains(&class)
     }
 
+    /// Whether a class is defined in a file that is checked.
+    fn is_ours(&self, class: Sym) -> bool {
+        self.bases.contains_key(&class) && !self.installed.contains(&class)
+    }
+
+    /// The module at a path, if it is checked.
+    fn our_module(&self, path: Sym) -> Option<u32> {
+        self.modules.get(&path).copied().filter(|module| (*module as usize) < self.checked)
+    }
+
     fn is_class(&self, path: Sym) -> bool {
         self.bases.contains_key(&path) || self.names.foreign.contains(&path)
     }
@@ -1031,7 +1063,14 @@ impl<'f> Tree<'f> {
                 || is_outside && self.names.foreign.contains(&class);
             is_known.then(|| SmallVec::from_iter([Type::class(class)]))
         });
-        found.unwrap_or_default()
+        found.or_else(|| self.made(file, name)).unwrap_or_default()
+    }
+
+    /// A class that a file imports from a package that makes it in a way that is not followed.
+    fn made(&self, file: u32, name: Sym) -> Option<TypeSet> {
+        let class = self.names.at(self.files[file as usize].bindings.get(&name)?.full);
+        let is_made = self.names.foreign.contains(&class);
+        is_made.then(|| SmallVec::from_iter([Type::class(class)]))
     }
 
     /// Finds the attributes that hold a class rules name, on whichever class they are.
@@ -1042,8 +1081,8 @@ impl<'f> Tree<'f> {
         let mut is_named = FxHashMap::<Sym, bool>::default();
         let mut cleared = FxHashSet::default();
         let mut forbidden = FxHashMap::<Sym, Vec<TypeSet>>::default();
-        for ((_, attr), types) in &self.self_attrs {
-            if types.is_empty() || cleared.contains(attr) {
+        for ((class, attr), types) in &self.self_attrs {
+            if types.is_empty() || self.installed.contains(class) || cleared.contains(attr) {
                 continue;
             }
             let holds_one = types.iter().any(|one| {
@@ -1089,7 +1128,9 @@ impl<'f> Tree<'f> {
                 mask |= known;
                 hits.push(join(*class, method));
             }
-            if self.methods.contains_key(&(*class, method)) {
+            // One a package overrides is still a call through what it is above.
+            let own = self.methods.get(&(*class, method));
+            if own.is_some_and(|key| *key < self.installed_from) {
                 break;
             }
         }
@@ -1644,7 +1685,7 @@ impl<'t, 'f> Reader<'t, 'f> {
         }
         if let Some(name) = names.get(at as usize) {
             self.own_attr(one, *name, found);
-        } else if let (false, 0, [only]) = (tree.bases.contains_key(&one.class), at, one.args()) {
+        } else if let (false, 0, [only]) = (tree.is_ours(one.class), at, one.args()) {
             // `case Ok(room)` of an `Ok[Room]` out of the tree.
             insert(found, only.iter().cloned());
         }
@@ -1774,7 +1815,9 @@ impl<'t, 'f> Reader<'t, 'f> {
     /// Whether a value is surely of classes out of the tree, whose attributes are not known.
     fn is_foreign(&mut self, node: u32, locals: &Locals) -> bool {
         let types = self.known_types(node, locals);
-        !types.is_empty() && types.iter().all(|one| self.tree.names.foreign.contains(&one.class))
+        let (foreign, installed) = (&self.tree.names.foreign, &self.tree.installed);
+        let is_foreign = |class: &Sym| foreign.contains(class) || installed.contains(class);
+        !types.is_empty() && types.iter().all(|one| is_foreign(&one.class))
     }
 
     /// Whether a class the value is known to have sets the attribute, to something untyped if the
@@ -1949,6 +1992,18 @@ impl<'t, 'f> Reader<'t, 'f> {
             }
             _ => {}
         }
+        // What a package does is not followed: a rule names what is slow of it.
+        reached.targets.retain(|target| {
+            if target.key < tree.installed_from {
+                return true;
+            }
+            let named = tree.outside.installed.get(&target.key).filter(|_| read.called);
+            for (mask, path) in named.into_iter().flatten() {
+                reached.outside |= mask;
+                reached.hits.push(*path);
+            }
+            false
+        });
         let is_spawned = self.is_spawned(read, locals);
         if read.idle && read.spawned || is_spawned {
             reached.outside = 0;
@@ -2004,14 +2059,14 @@ impl<'t, 'f> Reader<'t, 'f> {
         let Some(path) = self.imported_path(node, locals) else { return false };
         let is_variable = match self.file.nodes[node as usize] {
             Node::Name(name) => self.file.bindings.get(&name).is_some_and(|binding| {
-                binding.imported.is_some() && self.tree.modules.contains_key(&binding.origin)
+                binding.imported.is_some() && self.tree.our_module(binding.origin).is_some()
             }),
             Node::Attr(owner, _) => self
                 .imported_path(owner, locals)
-                .is_some_and(|module| self.tree.modules.contains_key(&module)),
+                .is_some_and(|module| self.tree.our_module(module).is_some()),
             _ => false,
         };
-        !is_variable || self.tree.modules.contains_key(&path)
+        !is_variable || self.tree.our_module(path).is_some()
     }
 
     /// Whether nothing says what a call is made on.
@@ -2066,7 +2121,7 @@ struct Graph {
 
 impl Graph {
     fn new(tree: &Tree<'_>, seeds: &[Vec<Key>]) -> Self {
-        let mut edges: Vec<Edges> = (0..tree.files.len() as u32)
+        let mut edges: Vec<Edges> = (0..tree.checked as u32)
             .into_par_iter()
             .flat_map_iter(|index| {
                 let mut reader = Reader::new(tree, index);
@@ -2152,10 +2207,16 @@ impl Graph {
     }
 }
 
-pub(crate) fn link(files: &mut [FileFacts], config: &Config, rules: &[Rule]) -> Linked {
-    let names = resolve_classes(files, config);
+/// Checks the first of the files, of which the others are only read for their types.
+pub(crate) fn link(
+    files: &mut [FileFacts],
+    checked: usize,
+    config: &Config,
+    rules: &[Rule],
+) -> Linked {
+    let names = resolve_classes(files, checked, config);
     let files = &*files;
-    let mut tree = Tree::new(files, names);
+    let mut tree = Tree::new(files, checked, names);
     let mut linked = Linked::default();
     let mut seeds = vec![Vec::<Key>::new(); rules.len()];
     let called = forbid(&mut tree, config, &mut seeds, &mut linked);
@@ -2195,7 +2256,7 @@ fn forbid(
     seeds: &mut [Vec<Key>],
     linked: &mut Linked,
 ) -> Vec<(usize, Sym)> {
-    let files = tree.files;
+    let files = &tree.files[..tree.checked];
     let tops: FxHashSet<Sym> = files.iter().map(|file| file.top).collect();
     let mut called = Vec::new();
     for (entry, named) in config.forbidden.iter().enumerate() {
@@ -2214,17 +2275,17 @@ fn forbid(
             What::Member { owner, name } => {
                 let path = tree.names.at(join(owner, name));
                 let class = tree.names.at(owner);
-                if tree.bases.contains_key(&path) {
+                if tree.is_ours(path) {
                     (vec![path], What::Class(Class::At(path)))
-                } else if tree.bases.contains_key(&class) {
+                } else if tree.is_ours(class) {
                     (vec![class], What::Method(Class::At(class), name))
-                } else if let Some(module) = tree.modules.get(&owner).copied() {
+                } else if let Some(module) = tree.our_module(owner) {
                     let key = tree.function(module, name);
                     if key != NO_KEY {
                         seeds.push(key);
                     } else if let Some(binding) = files[module as usize].bindings.get(&name)
                         && let Some(imported) = binding.imported
-                        && !tree.modules.contains_key(&binding.origin)
+                        && tree.our_module(binding.origin).is_none()
                     {
                         let from = (binding.origin, imported);
                         *tree.outside.functions.entry(from).or_default() |= bit;
@@ -2238,8 +2299,13 @@ fn forbid(
                     continue;
                 } else {
                     *tree.outside.functions.entry((owner, name)).or_default() |= bit;
-                    tree.outside.forbid_method(owner, name, bit);
-                    called.push((entry, join(owner, name)));
+                    tree.outside.forbid_method(class, name, bit);
+                    if let Some(module) = tree.modules.get(&owner) {
+                        let key = tree.function(*module, name);
+                        let named = tree.outside.installed.entry(key).or_default();
+                        named.push((bit, join(class, name)));
+                    }
+                    called.push((entry, join(class, name)));
                     continue;
                 }
             }
@@ -2247,7 +2313,7 @@ fn forbid(
         let mut is_outside = false;
         let mut unknown = None;
         for class in classes.iter().copied() {
-            let is_defined = tree.bases.contains_key(&class);
+            let is_defined = tree.is_ours(class);
             match what {
                 What::Class(at) if !is_defined || named.is_glob => {
                     is_outside = true;
@@ -2275,13 +2341,14 @@ fn forbid(
                         }
                     }
                 }
-                What::Method(_, name) if tree.methods.contains_key(&(class, name)) => {
+                What::Method(_, name)
+                    if is_defined && tree.methods.contains_key(&(class, name)) =>
+                {
                     seeds.extend(tree.dispatched(class, name));
                 }
                 What::Method(_, name) => {
                     let is_inherited = tree.line(&class).iter().any(|above| {
-                        !tree.bases.contains_key(above)
-                            || tree.methods.contains_key(&(*above, name))
+                        !tree.is_ours(*above) || tree.methods.contains_key(&(*above, name))
                     });
                     if is_inherited {
                         is_outside = true;
@@ -2412,7 +2479,7 @@ fn check(
     let mut excepted = FxHashMap::<(u32, u32), usize>::default();
     let mut exceptions = vec![(false, false); rule.exceptions.len()];
     for (index, name) in rule.exceptions.iter().enumerate() {
-        for (file_index, file) in tree.files.iter().enumerate() {
+        for (file_index, file) in tree.files[..tree.checked].iter().enumerate() {
             let Some(qualname) =
                 name.strip_prefix(&file.module_name).and_then(|rest| rest.strip_prefix('.'))
             else {
