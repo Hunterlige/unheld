@@ -24,6 +24,9 @@ classifiers = [
   "Typing :: Typed",
 ]
 
+[project.scripts]
+unheld = "unheld._cli:main"
+
 [project.urls]
 Homepage = "https://github.com/Hunterlige/unheld"
 

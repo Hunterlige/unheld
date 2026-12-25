@@ -11,7 +11,7 @@ through functions, methods and imports to the one that breaks them.
 
 - ⚡️ Checks Home Assistant's 11,206 files in 0.36 s, 11x faster than Python parses them
 - 🔎 Finds calls made indirectly, and prints the path to each
-- 🧩 Rules for anything held by `with` or `async with`: transactions, locks, timeouts
+- 🧩 Rules for anything held by `with`, `async with` or a decorator: transactions, locks, timeouts
 - 🪶 A Rust core, installable via pip, with no Python dependencies
 - 🐍 Python 3.11 to 3.15
 - 🧵 Reads files in parallel, without running them
@@ -41,7 +41,6 @@ Say what is held, and what must not be called while it is:
 ```python
 # check.py
 import sys
-from pathlib import Path
 
 import unheld
 
@@ -49,10 +48,11 @@ rule = unheld.Rule(
     "no-request-in-a-transaction",
     held=unheld.Held("transaction", opened_by=("*_session",)),
     forbids=unheld.HTTP,
+    fix="Send it after the block, or from a job.",
 )
 
-report = unheld.check(Path("src").rglob("*.py"), root="src", rules=[rule])
-print(*report.findings, sep="\n")
+report = unheld.check(["src"], root="src", rules=[rule])
+print(report)
 sys.exit(not report.ok)
 ```
 
@@ -77,27 +77,63 @@ async def notify(order):
 `python check.py` prints the call and the path to the request:
 
 ```
-src/billing.py:8: cancel calls notify -> notify -> client.post in the transaction held from line 6
+src/billing.py:8: no-request-in-a-transaction: cancel calls notify -> client.post in the transaction held from line 6
+    -> notify (src/billing.py:11)
+    -> client.post (src/billing.py:13)
+    fix: Send it after the block, or from a job.
+no-request-in-a-transaction: held in 1 place, with 2 calls, 1 of them not followed
+1 violation, 0 problems, 0 files skipped
 ```
+
+`root` is the directory the files are imported from, or a list of them.
+
+### From the command line
+
+The same rule can live in `pyproject.toml`, for `unheld` to check:
+
+```toml
+[tool.unheld]
+root = "src"
+
+[[tool.unheld.rules]]
+id = "no-request-in-a-transaction"
+held = { name = "transaction", opened-by = ["*_session"] }
+forbids = ["unheld.HTTP"]
+fix = "Send it after the block, or from a job."
+```
+
+`paths` says what to check if it is not all of `root`. `--format json` and `--format github` print
+for a program and for GitHub's annotations. It exits with 1 if it finds something, and 2 if the
+settings are wrong.
 
 ### What is held
 
-`opened_by` names what a `with` or `async with` opens, whether or not it is called.
-`*_session` matches `db.write_session()`, and `*lock` matches `self.lock`.
+A name matches the last parts of what the code writes or imports, and can start or end with a `*`.
+
+| `Held(...)` | Holds in |
+| --- | --- |
+| `opened_by=("*_session",)` | `with db.write_session():` |
+| `opened_by=("*lock", "*_locks")` | `with self.lock:` and `with self.user_locks[id]:` |
+| `opened_by=("transaction.atomic",)` | `with transaction.atomic():` and under `@transaction.atomic` |
+| `passed_as=("session", "AsyncSession")` | functions with a parameter annotated `AsyncSession`, or named `session` with no annotation |
+
+`released_by=("commit",)` ends it early: after `session.commit()`, the rest of the block may be slow.
 
 ### What a rule forbids
 
 | `forbids` | Forbids |
 | --- | --- |
 | `asyncio.sleep`, `app.images.resize` | that function |
-| `Cache.refresh` | that method |
+| `Cache.refresh`, `redis.Redis.get`, `*Client.send` | that method |
 | `Mailer`, a class in your code | its async methods and its subclasses' |
 | `Storage`, an abstract class in your code | its abstract async methods |
+| `Storage.*` | all its methods and its subclasses', async or not |
 | `Redis`, a class from a library | every call through it |
+| `subprocess.Popen`, with its module | that, and creating one |
 | `*Client` | every call through a class whose name ends in `Client` |
 | `*unheld.HTTP` | requests made with aiohttp, httpx, httpx2 or requests |
 
-A class in your code forbids only async methods. Name any other method, as in `Mailer.send`.
+`Redis` is any class of that name; `redis.Redis` is only the one from `redis`, however it is imported.
 
 ### What runs while it is held
 
@@ -107,24 +143,37 @@ It does not if the result is dropped or stored, since it then runs later:
 ```python
 await retry(self.fetch)  # runs fetch
 self.cancel = call_later(5, self.fetch)  # does not
+on_commit(lambda: self.fetch())  # does not
+Thread(target=self.fetch).start()  # does not, unless something joins it
 ```
 
-### Options
+### What a report holds
 
-- `Held(passed_as=("session", "AsyncSession"))` also covers functions handed the held thing,
-  by an unannotated parameter's name or by its annotation.
-- `Rule(exceptions={"app.legacy.import_orders": "why"})` allows a function to break the rule. An
-  exception that is no longer needed is reported.
+- `violations`: the calls that break a rule, with the file and line of each `step`.
+- `problems`: what is wrong with the check itself, such as a rule that holds nothing, a name that
+  is not defined, an exception that is no longer needed, or a wrong `root`.
+- `skipped`: the files that do not parse.
+- `coverage`: how much each rule looked at, and which of its names nothing matches.
+
+`ok` is true if the first three are empty.
+
+### Allowing a violation
+
+`Rule(exceptions={"app.legacy.import_orders": "why"})` allows a function to break the rule, and
+others to call it. An exception that is no longer needed is a problem.
+
+To adopt a rule in code that already breaks it, set `baseline = "unheld-baseline.txt"` in
+`pyproject.toml` and run `unheld --write-baseline`. Only new violations are then found, and those
+you fix must leave the file. From Python, pass their `key` to `Report.accept`.
 
 ## Limitations
 
 unheld does not see:
 
-- a value whose type it cannot tell, such as an element of a container
+- a value whose type it cannot tell, such as an element of a container; `coverage` counts the calls
+  made on one
 - a function run right away by a call whose result is dropped, such as `each(items, self.save)`
-- a thing held without a `with` block, such as by `lock.acquire()` or a decorator
-
-It knows a class by its name alone, so two classes with one name are read as one.
+- a thing held without a block or a decorator, such as by `lock.acquire()`
 
 ## License
 

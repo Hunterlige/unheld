@@ -31,6 +31,12 @@ class Payments(abc.ABC):
     async def history(self, db):
         return await db.scalars()
 """
+HOLDS = """
+def hold(session): ...
+
+def hold_a_lock(lock):
+    with lock: ...
+"""
 STORE = """
 async def write(data): ...
 
@@ -46,11 +52,12 @@ def report(tmp_path: Path):
             "mailer.py": MAILER,
             "payments.py": PAYMENTS,
             "app/store.py": STORE,
+            "holds.py": HOLDS,
             "app/main.py": app,
             **{f"{name}.py": source for name, source in others.items()},
         }
         for name, source in files.items():
-            (tmp_path / name).parent.mkdir(exist_ok=True)
+            (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
             (tmp_path / name).write_text(source)
         return unheld.check(
             [tmp_path / name for name in files], root=tmp_path, rules=[rule]
@@ -397,13 +404,20 @@ async def notify(mailer: Mailer):
         rule=RULE,
         path=tmp_path / "app/main.py",
         line=8,
+        module="app.main",
         function="Service.f",
         call="notify",
         held_from=6,
-        via=("notify", "Mailer.send"),
+        steps=(
+            unheld.Step("notify", tmp_path / "app/notify.py", 2),
+            unheld.Step("Mailer.send", tmp_path / "mailer.py", 3),
+        ),
     )
+    assert found.via == ("notify", "Mailer.send")
+    assert found.qualname == "app.main.Service.f"
     assert str(found).endswith(
-        "main.py:8: Service.f calls notify -> notify -> Mailer.send in the session held from line 6"
+        "main.py:8: no-slow-call: Service.f calls notify -> Mailer.send "
+        "in the session held from line 6"
     )
 
 
@@ -441,7 +455,7 @@ def test_a_name_the_code_does_not_define_is_found(report, name: str):
 
 
 @pytest.mark.parametrize(
-    "name", ["", "*", "a*b", "httpx", "pkg.Client", "pkg.Client.send"]
+    "name", ["", "*", "a*b", "httpx", "httpx.*", "pkg.*Client", "Client()", "a..b"]
 )
 def test_a_name_that_cannot_be_matched_is_refused(report, name: str):
     with pytest.raises(ValueError):
@@ -467,7 +481,7 @@ async def f(db, mailer: Mailer):
         await mailer.send("a")
 """)
     paths = sorted(tmp_path.rglob("*.py"))
-    [found] = unheld.check(paths, root=tmp_path, rules=[RULE, lock]).findings
+    [found] = unheld.check(paths, root=tmp_path, rules=[RULE, lock]).violations
     assert found.rule is lock
 
 
@@ -510,7 +524,7 @@ def test_a_block_that_opens_something_else_holds_nothing(report):
 import requests
 
 def f(lock):
-    with lock.reader, open("a"), lock[0]:
+    with lock.reader, open("a"), closing(lock):
         requests.get("a")
 """
     assert report(app, rule=lock).ok
@@ -537,3 +551,560 @@ async def f(session, loud: Loud):
 """
     boxed = "class Boxed[T](Mailer): ..."
     assert only(report(app, boxed=boxed)).call == "loud.send"
+
+
+IN_A_TRANSACTION = """
+import time
+from functools import partial
+
+def slow():
+    time.sleep(1)
+
+def f(db, on_commit, pool):
+    with db.write_session():
+        {body}
+"""
+
+
+@pytest.fixture
+def body(report):
+    rule = dataclasses.replace(RULE, forbids=("time.sleep",))
+
+    def check(body: str) -> unheld.Report:
+        return report(IN_A_TRANSACTION.format(body=body), rule=rule)
+
+    return check
+
+
+@pytest.mark.parametrize(
+    "deferred",
+    [
+        "on_commit(lambda: slow())",
+        "on_commit(lambda: time.sleep(1))",
+        "cb = lambda: slow(); on_commit(cb)",
+        "cb = slow; on_commit(cb)",
+        "cb = partial(slow, 1); on_commit(cb)",
+        "slow.delay()",
+        "result = slow.apply_async()",
+        "name = slow.__name__",
+        "slow is None",
+        "t = Thread(target=slow); t.start()",
+        "t = Thread(target=slow); t.start(); return t",
+        "future = pool.submit(slow); future.add_done_callback(print)",
+        "return Task(run=slow)",
+    ],
+)
+def test_what_runs_later_is_not_run_while_held(body, deferred: str):
+    assert body(deferred).ok
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        "return retry(lambda: slow())",
+        "cb = lambda: slow(); cb()",
+        "pool = lambda: slow(); pool()",
+        "cb = slow; cb()",
+        "cb = partial(slow, 1); cb()",
+        "t = Thread(target=slow); t.start(); t.join()",
+        "future = pool.submit(slow); future.result()",
+        "result = retry(slow); return list(result)",
+        "on_commit(slow())",
+    ],
+)
+def test_what_is_run_or_waited_for_runs_while_held(body, run: str):
+    assert not body(run).ok
+
+
+def test_a_coroutine_handed_to_a_task_nothing_waits_for_runs_later(report):
+    app = """
+import asyncio, httpx
+
+async def f(session, client: httpx.AsyncClient):
+    {body}
+"""
+    assert report(app.format(body="asyncio.create_task(client.get(1))")).ok
+    waited = "task = asyncio.create_task(client.get(1)); await task"
+    assert not report(app.format(body=waited)).ok
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    ["dict[str, Mailer]", "list[Mailer]", "Callable[[Mailer], None]", "type[Mailer]"],
+)
+def test_a_container_is_not_what_it_contains(report, annotation: str):
+    assert report(f"async def f(session, x: {annotation}): x.send(1)").ok
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        "Mailer | None",
+        "Optional[Mailer]",
+        "Union[None, Mailer]",
+        "Annotated[Mailer, Depends(make)]",
+        "'Mailer | None'",
+        "'Optional[Mailer]'",
+    ],
+)
+def test_a_value_that_may_be_of_a_class_is(report, annotation: str):
+    assert not report(f"async def f(session, x: {annotation}): x.send(1)").ok
+
+
+def test_a_factory_of_the_held_thing_is_not_it(report):
+    app = """
+async def f(make: sessionmaker[orm.Session], mailer: Mailer):
+    await mailer.send(1)
+"""
+    assert report(app).ok
+
+
+def test_a_bare_final_says_nothing_of_the_type(report):
+    app = """
+async def f(session):
+    client: Final = api.UserApiClient()
+    await client.GetUser()
+"""
+    assert not report(app).ok
+
+
+def test_only_the_method_that_runs_is_followed(report):
+    app = """
+import requests
+
+class Base:
+    def go(self): requests.get("u")
+
+class Quiet(Base):
+    def go(self): ...
+
+class Loud(Base): ...
+
+def f(session, one: {cls}):
+    one.go()
+"""
+    assert report(app.format(cls="Quiet")).ok
+    assert not report(app.format(cls="Loud")).ok
+    assert not report(app.format(cls="Base")).ok
+
+
+def test_an_override_of_an_abstract_method_is_forbidden_too(report):
+    app = """
+from payments import Payments
+
+class Fake(Payments):
+    async def charge(self, amount): ...
+
+async def f(session, fake: Fake):
+    await fake.charge(1)
+"""
+    assert only(report(app)).call == "fake.charge"
+
+
+def test_two_classes_of_one_name_are_told_apart(report):
+    others = {
+        "loud": "import requests\nclass Conn:\n    def go(self): requests.get(1)",
+        "quiet": "class Conn:\n    def go(self): ...",
+        "again": "from quiet import Conn",
+    }
+    app = "from {module} import Conn\ndef f(session, conn: Conn): conn.go()"
+    assert report(app.format(module="quiet"), **others).ok
+    assert report(app.format(module="again"), **others).ok
+    assert not report(app.format(module="loud"), **others).ok
+
+
+def test_a_class_of_the_same_name_does_not_hide_a_library_one(report):
+    rule = dataclasses.replace(RULE, forbids=("Redis",))
+    app = "from redis import Redis\ndef f(session, r: Redis): r.get(1)"
+    other = "class Redis:\n    async def go(self): ..."
+    assert only(report(app, rule=rule, other=other)).call == "r.get"
+
+
+@pytest.mark.parametrize(
+    "imports",
+    [
+        "from app.pkg import Client",
+        "from app.pkg.client import Client",
+        "from .pkg import Client",
+        "import app.pkg.client\nClient = app.pkg.client.Client",
+        "if TYPE_CHECKING:\n    from app.pkg import Client",
+        "try:\n    from app.pkg import Client\nexcept ImportError: ...",
+        "from app.star import *",
+    ],
+)
+def test_a_class_is_followed_through_imports(report, imports: str):
+    others = {
+        "app/pkg/__init__": "from .client import Client",
+        "app/pkg/client": "import requests\nclass Client:\n"
+        "    def go(self): requests.get(1)",
+        "app/star": "from app.pkg import Client",
+    }
+    app = f"{imports}\ndef f(session, client: Client): client.go()"
+    assert only(report(app, **others)).via == ("Client.go", "requests.get")
+
+
+@pytest.mark.parametrize("function", ["helper", "deep"])
+def test_an_exception_on_a_helper_covers_its_callers(report, function: str):
+    app = """
+import requests
+
+def f(session): helper()
+def helper(): deep()
+def deep(): requests.get("u")
+"""
+    exceptions = {f"app.main.{function}": "why"}
+    assert not report(app).ok
+    assert report(app, rule=dataclasses.replace(RULE, exceptions=exceptions)).ok
+
+
+def test_an_exception_on_a_helper_nothing_calls_while_holding_is_stale(report):
+    app = """
+import requests
+
+def f(session): ...
+def helper(): requests.get("u")
+"""
+    rule = dataclasses.replace(RULE, exceptions={"app.main.helper": "why"})
+    assert report(app, rule=rule).problems == (
+        unheld.StaleException(rule, "app.main.helper", True),
+    )
+
+
+def test_a_function_a_rule_names_can_be_excepted(report):
+    rule = dataclasses.replace(RULE, exceptions={"app.store.write": "why"})
+    app = "from app.store import write\nasync def f(session): await write(1)"
+    assert report(app, rule=rule).ok
+
+
+@pytest.mark.parametrize(
+    ("name", "app"),
+    [
+        ("redis.Redis.get", "from redis import Redis\ndef f(session, r: Redis): r.get(1)"),
+        ("Redis.get", "import redis\ndef f(session): redis.Redis().get(1)"),
+        ("redis.Redis", "import redis\ndef f(session, r: redis.Redis): r.get(1)"),
+        ("redis.Redis.*", "import redis\ndef f(session, r: redis.Redis): r.get(1)"),
+        ("*Redis.get", "import redis\ndef f(session, r: redis.MyRedis): r.get(1)"),
+        ("Redis.get", ("import redis\nclass R(redis.Redis): ...\n"
+         "def f(session, r: R): r.get(1)")),
+        ("subprocess.Popen", "import subprocess\ndef f(session): subprocess.Popen(1)"),
+        ("subprocess.Popen", "from subprocess import Popen\ndef f(session): Popen(1)"),
+        ("stripe.Charge.create", "import stripe\ndef f(session): stripe.Charge.create()"),
+        ("PIL.Image.open", "from PIL import Image\ndef f(session): Image.open(1)"),
+        ("urllib.request.urlopen",
+         "import urllib.request\ndef f(session): urllib.request.urlopen(1)"),
+        ("Local.*", ("class Local:\n    def go(self): ...\n"
+         "def f(session, x: Local): x.go()")),
+        ("app.main.Local.go", ("class Local:\n    def go(self): ...\n"
+         "def f(session, x: Local): x.go()")),
+        ("Local.go", ("class Base:\n    def go(self): ...\nclass Local(Base): ...\n"
+         "def f(session, x: Local): x.go()")),
+        ("app.again.write", "from app.again import write\ndef f(session): write(1)"),
+    ],
+)  # fmt: skip
+def test_a_name_finds_the_call_it_stands_for(report, name: str, app: str):
+    rule = dataclasses.replace(RULE, forbids=(name,))
+    again = {"app/again": "from app.store import write"}
+    assert only(report(app, rule=rule, **again))
+
+
+@pytest.mark.parametrize(
+    ("name", "app"),
+    [
+        ("redis.Redis.get", "from redis import Redis\ndef f(session, r: Redis): r.set(1)"),
+        ("redis.Redis.get", "from other import Redis\ndef f(session, r: Redis): r.get(1)"),
+        ("redis.Redis.*", "import redis\ndef f(session): redis.Redis()"),
+        ("Local.go", ("class Base:\n    def go(self): ...\nclass Local(Base): ...\n"
+         "def f(session, x: Base): x.go()")),
+    ],
+)  # fmt: skip
+def test_a_name_finds_no_other_call(report, name: str, app: str):
+    assert not report(app, rule=dataclasses.replace(RULE, forbids=(name,))).violations
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "httpx.Client().get(1)",
+        "requests.Session().post(1)",
+        "httpx.AsyncClient().stream(1)",
+    ],
+)
+def test_http_covers_clients_and_sessions(report, call: str):
+    assert not report(f"import httpx, requests\ndef f(session): {call}").ok
+
+
+def test_http_is_only_requests(report):
+    app = """
+import httpx
+
+async def f(session, client: httpx.AsyncClient):
+    client.headers.copy()
+    client.cookies.clear()
+    await client.aclose()
+"""
+    assert report(app).ok
+
+
+def opens(names: tuple[str, ...], **options: tuple[str, ...]) -> unheld.Rule:
+    held = unheld.Held("transaction", opened_by=names, **options)
+    return unheld.Rule("r", held, ("time.sleep",))
+
+
+@pytest.mark.parametrize(
+    ("name", "opened"),
+    [
+        ("transaction.atomic", "with transaction.atomic()"),
+        ("transaction.atomic", "with atomic()"),
+        ("django.db.transaction.atomic", "with transaction.atomic()"),
+        ("*_lock.get", "with self.my_lock.get()"),
+        ("*locks", "with self.locks[key]"),
+        ("Semaphore", "async with await Semaphore(1)"),
+        ("atomic", "with outbox(transaction.atomic(), flush=False)"),
+        ("atomic", "with transaction.atomic() if key else nullcontext()"),
+    ],
+)
+def test_a_block_opens_what_it_is_written_as(report, name: str, opened: str):
+    app = f"""
+import time
+from django.db import transaction
+from django.db.transaction import atomic
+
+async def f(self, key):
+    {opened}:
+        time.sleep(1)
+"""
+    assert only(report(app, rule=opens((name,)))).held_from == 7
+
+
+@pytest.mark.parametrize("decorator", ["transaction.atomic", "transaction.atomic()"])
+def test_a_decorator_holds_for_the_whole_function(report, decorator: str):
+    app = f"""
+import time
+
+@{decorator}
+def f():
+    time.sleep(1)
+"""
+    assert only(report(app, rule=opens(("transaction.atomic",)))).held_from == 4
+
+
+@pytest.mark.parametrize("name", ["*Session", "Session", "orm.Session", "*_session"])
+def test_what_is_passed_can_be_a_glob(report, name: str):
+    app = """
+import time
+
+def f(s: orm.Session): time.sleep(1)
+def g(db_session): time.sleep(1)
+"""
+    rule = unheld.Rule("r", unheld.Held("s", passed_as=(name,)), ("time.sleep",))
+    assert only(report(app, rule=rule))
+
+
+@pytest.mark.parametrize(
+    ("body", "is_held"),
+    [
+        ("s.commit(); time.sleep(1)", False),
+        ("s.db.commit(); time.sleep(1)", False),
+        ("time.sleep(1); s.commit()", True),
+        ("other.commit(); time.sleep(1)", True),
+        ("s.flush(); time.sleep(1)", True),
+        ("[s.commit() for _ in s]; time.sleep(1)", True),
+    ],
+)
+def test_a_release_ends_what_is_held(report, body: str, is_held: bool):
+    rule = opens(("begin",), passed_as=("s",), released_by=("commit",))
+    block = f"import time\ndef f(db, other):\n    with db.begin() as s:\n        {body}"
+    handed = f"import time\ndef f(s, other):\n    {body}"
+    assert report(block, rule=rule).ok is not is_held
+    assert report(handed, rule=rule).ok is not is_held
+
+
+def test_a_call_in_nested_blocks_is_found_once(report):
+    app = """
+import time
+
+def f():
+    with atomic():
+        with atomic():
+            time.sleep(1)
+"""
+    assert only(report(app, rule=opens(("atomic",)))).held_from == 5
+
+
+def test_a_rule_that_checks_nothing_is_found(report):
+    rule = opens(("atomik",))
+    found = report("def f(): ...", rule=rule)
+    assert found.problems == (unheld.NothingHeld(rule),)
+    assert not found.ok
+
+
+def test_a_class_with_no_async_method_is_found(report):
+    rule = dataclasses.replace(RULE, forbids=("Local",))
+    found = report("class Local:\n    def go(self): ...", rule=rule)
+    assert found.problems == (unheld.UnknownName(rule, "Local", is_defined=True),)
+    assert "Local.*" in str(found)
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        unheld.Rule("r", unheld.Held("s"), ("time.sleep",)),
+        unheld.Rule("r", unheld.Held("s", opened_by=("a",)), ()),
+        unheld.Rule("r", unheld.Held("s", opened_by=("a()",)), ("time.sleep",)),
+        unheld.Rule("r", unheld.Held("s", ("a",), (), ("s.commit",)), ("time.sleep",)),
+    ],
+)
+def test_a_rule_that_cannot_mean_anything_is_refused(report, rule: unheld.Rule):
+    with pytest.raises(ValueError, match="^r: "):
+        report("", rule=rule)
+
+
+def test_a_string_in_place_of_a_tuple_is_refused():
+    with pytest.raises(TypeError, match="opened_by"):
+        unheld.Held("s", opened_by="atomic")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="unpack"):
+        unheld.Rule("r", SESSION, (unheld.HTTP, "Mailer"))  # type: ignore[arg-type]
+
+
+def test_nothing_to_check_is_refused(tmp_path: Path):
+    with pytest.raises(ValueError, match="no files"):
+        unheld.check([], root=tmp_path, rules=[RULE])
+    (tmp_path / "a.py").write_text("")
+    with pytest.raises(ValueError, match="no rules"):
+        unheld.check([tmp_path / "a.py"], root=tmp_path, rules=[])
+    with pytest.raises(ValueError, match="two rules"):
+        unheld.check([tmp_path / "a.py"], root=tmp_path, rules=[RULE, RULE])
+
+
+def test_coverage_says_what_a_rule_looked_at(report):
+    app = """
+def f(session, mailer: Mailer, x):
+    mailer.describe()
+    x.go()
+"""
+    rule = dataclasses.replace(RULE, forbids=("Mailer", "Mailr", "requests.gett"))
+    [covered] = report(app, rule=rule).coverage
+    assert (covered.held, covered.calls, covered.unresolved) == (2, 2, 1)
+    assert covered.unmatched == (
+        "Mailr",
+        "requests.gett",
+        "*_session",
+        "Session",
+        "orm.Session",
+    )
+    assert "Mailr" in str(covered)
+
+
+PACKAGE = {
+    "src/app/__init__.py": "",
+    "src/app/slow.py": "import time\ndef slow(): time.sleep(1)",
+    "src/app/main.py": "from app.slow import slow\ndef f():\n    with atomic(): slow()",
+}
+
+
+@pytest.fixture
+def package(tmp_path: Path) -> Path:
+    for name, source in PACKAGE.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(source)
+    return tmp_path
+
+
+@pytest.mark.parametrize("root", ["", "src/app"])
+def test_a_wrong_root_is_found(package: Path, root: str):
+    rules = [opens(("atomic",))]
+    right = unheld.check([package], root=package / "src", rules=rules)
+    assert [type(found) for found in right.findings] == [unheld.Violation]
+    [problem] = unheld.check([package], root=package / root, rules=rules).problems
+    assert isinstance(problem, unheld.WrongRoot)
+    assert problem.suggested.resolve() == (package / "src").resolve()
+
+
+def test_files_can_have_several_roots(package: Path):
+    (package / "lib").mkdir()
+    (package / "lib/use.py").write_text(
+        "from app.slow import slow\ndef g():\n    with atomic(): slow()"
+    )
+    roots = [package / "src", package / "lib"]
+    report = unheld.check([package], root=roots, rules=[opens(("atomic",))])
+    assert [found.qualname for found in report.violations] == ["use.g", "app.main.f"]
+
+
+def test_a_report_reads_as_text(report, tmp_path: Path):
+    rule = dataclasses.replace(RULE, fix="Send it after.")
+    app = """
+from mailer import Mailer
+
+async def f(session, mailer: Mailer): await mailer.send(1)
+async def g(session, mailer: Mailer): await mailer.send(2)
+"""
+    text = str(report(app, rule=rule, bad="def f(:"))
+    assert (
+        f"no-slow-call: 2 calls end in Mailer.send ({tmp_path / 'mailer.py'}:3)" in text
+    )
+    assert text.count("fix: Send it after.") == 1
+    assert f"{tmp_path / 'bad.py'}:1: skipped: " in text
+    assert text.endswith("2 violations, 0 problems, 1 file skipped")
+
+
+def test_accepted_violations_can_only_shrink(report):
+    app = """
+async def f(session, mailer: Mailer):
+    await mailer.send("a")
+    await mailer.send("b")
+"""
+    found = report(app)
+    keys = [one.key for one in found.violations]
+    assert keys == ["no-slow-call: app.main.f calls mailer.send"] * 2
+    assert found.accept(keys).ok
+    assert len(found.accept(keys[:1]).violations) == 1
+    assert found.accept([*keys, keys[0]]).problems == (unheld.StaleAcceptance(keys[0]),)
+
+
+def test_findings_can_be_hashed(report):
+    found = report("async def f(session, mailer: Mailer): await mailer.send(1)")
+    assert len({*found.findings, *found.findings}) == 1
+
+
+def test_modules_that_import_everything_from_each_other(report):
+    names = [f"m{index}" for index in range(8)]
+    stars = "\n".join(f"from {name} import *" for name in names)
+    others = dict.fromkeys(names, stars)
+    app = "from m0 import Gone\ndef f(session, x: Gone): x.go()"
+    assert report(app, **others).ok
+
+
+def test_a_package_named_like_a_library_does_not_make_the_root_wrong(package: Path):
+    (package / "src/app/graphql").mkdir()
+    (package / "src/app/graphql/__init__.py").write_text("")
+    (package / "src/app/graphql/error.py").write_text("")
+    for index in range(5):
+        (package / f"src/app/use{index}.py").write_text("import graphql.error")
+    rules = [opens(("atomic",))]
+    assert not unheld.check([package], root=package / "src", rules=rules).problems
+
+
+def test_a_parameter_that_keeps_a_name_keeps_its_type(report):
+    app = """
+async def f(session, jobs):
+    mailer = Mailer()
+    await run(lambda mailer=mailer: mailer.send(1))
+"""
+    assert not report(app).ok
+
+
+def test_the_order_of_the_files_changes_nothing(package: Path):
+    (package / "src/app/other.py").write_text(
+        "import time\ndef other(): time.sleep(1)\ndef go(f): ..."
+    )
+    (package / "src/app/both.py").write_text(
+        "from app.slow import slow\nfrom app.other import other\n"
+        "def both(): slow(); other()\ndef h():\n    with atomic(): both()"
+    )
+    files = sorted((package / "src").rglob("*.py"))
+    reports = [
+        unheld.check(paths, root=package / "src", rules=[opens(("atomic",))])
+        for paths in (files, files[::-1], files + files)
+    ]
+    assert len(reports[0].violations) == 2
+    assert len({str(report) for report in reports}) == 1

@@ -2,13 +2,15 @@
 
 use std::collections::VecDeque;
 
+use std::sync::OnceLock;
+
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use crate::config::{Config, Mask, Rule};
-use crate::facts::{FileFacts, Local, Node, Ref, UNKNOWN};
-use crate::sym::{Sym, sym};
+use crate::config::{Class, Config, Mask, Rule, What};
+use crate::facts::{ClassPath, FileFacts, Local, Node, Ref, UNKNOWN};
+use crate::sym::{EMPTY, Sym, join, sym};
 
 /// A function by what calls it: a method of a class, a module function, or a nested function.
 type Key = u32;
@@ -31,11 +33,11 @@ pub(crate) struct RawViolation {
     pub scope: usize,
     pub call: (u32, u32),
     pub held_at: u32,
-    pub via: Vec<Step>,
+    pub via: Vec<RawStep>,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum Step {
+pub(crate) enum RawStep {
     Function {
         file: usize,
         scope: usize,
@@ -52,17 +54,42 @@ pub(crate) struct Linked {
     pub violations: Vec<RawViolation>,
     /// Rule, exception, and whether the function is still defined.
     pub stale: Vec<(usize, String, bool)>,
-    /// Rule and the name it lists.
-    pub unknown: Vec<(usize, String)>,
+    pub unknown: Vec<(usize, String, Unknown)>,
+    pub coverage: Vec<Coverage>,
+}
+
+/// Why a name a rule forbids stands for nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unknown {
+    NotDefined,
+    /// A class of the checked files with no async method, which it would forbid.
+    NoAsyncMethod,
+}
+
+/// What one rule looked at.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Coverage {
+    /// Blocks and functions that hold the thing.
+    pub held: usize,
+    /// Calls made while it is held.
+    pub calls: usize,
+    /// Those of them on a value whose type could not be told.
+    pub unresolved: usize,
+    /// Names of the rule that nothing in the checked files matches.
+    pub unmatched: Vec<String>,
 }
 
 struct Tree<'f> {
     files: &'f [FileFacts],
     modules: FxHashMap<Sym, u32>,
+    names: ClassNames,
     bases: FxHashMap<Sym, Vec<Sym>>,
     subclasses: FxHashMap<Sym, Vec<Sym>>,
     methods: FxHashMap<(Sym, Sym), Key>,
-    method_names: FxHashSet<Sym>,
+    /// The classes that define a method of each name, and its key.
+    definers: FxHashMap<Sym, Vec<(Sym, Key)>>,
+    /// Every class below each one that has any, found when first asked for.
+    families: FxHashMap<Sym, OnceLock<FxHashSet<Sym>>>,
     self_attrs: FxHashMap<(Sym, Sym), TypeSet>,
     attrs: FxHashMap<Sym, Attr>,
     /// The key of each scope, by file.
@@ -71,18 +98,186 @@ struct Tree<'f> {
     nested: Vec<FxHashMap<(u32, Sym), Key>>,
     /// The scopes that define each key.
     defined_by: Vec<SmallVec<[At; 1]>>,
-    /// Classes outside the tree any call through which is forbidden, with the rules that say so.
-    outside: FxHashMap<Sym, Mask>,
-    /// Functions outside the tree, by module and name.
-    outside_functions: FxHashMap<(Sym, Sym), Mask>,
+    outside: Outside,
+}
+
+/// What rules forbid that no function of the tree stands for.
+#[derive(Default)]
+struct Outside {
+    /// Classes any call through which is forbidden.
+    classes: FxHashMap<Sym, Mask>,
+    /// Classes that may not be called themselves.
+    built: FxHashMap<Sym, Mask>,
+    /// Methods, by class and name.
+    methods: FxHashMap<(Sym, Sym), Mask>,
+    /// The classes of `methods`.
+    owners: FxHashSet<Sym>,
+    /// Functions, by module and name.
+    functions: FxHashMap<(Sym, Sym), Mask>,
+}
+
+impl Outside {
+    fn forbid_method(&mut self, class: Sym, name: Sym, mask: Mask) {
+        *self.methods.entry((class, name)).or_default() |= mask;
+        self.owners.insert(class);
+    }
+
+    fn has_classes(&self) -> bool {
+        !self.classes.is_empty() || !self.methods.is_empty()
+    }
 }
 
 /// An attribute by name alone, whatever class it is on.
 #[derive(Debug, Default)]
 struct Attr {
     types: TypeSet,
-    /// The rules that forbid calls through it whichever class it is on, by every type it is given.
-    outside: Option<Mask>,
+    /// The types each class gives it, if every one of them holds a class that rules name.
+    /// None if one does not.
+    forbidden: Option<Vec<TypeSet>>,
+}
+
+/// Classes by path, following imports.
+#[derive(Default)]
+struct ClassNames {
+    /// The path a class is defined at, by the other paths it is named by.
+    moved: FxHashMap<Sym, Sym>,
+    /// Classes defined out of the tree.
+    foreign: FxHashSet<Sym>,
+    /// Classes a rule names alone, by the entry of `Config::forbidden` that does.
+    named: FxHashMap<u32, Vec<Sym>>,
+}
+
+impl ClassNames {
+    fn at(&self, path: Sym) -> Sym {
+        self.moved.get(&path).copied().unwrap_or(path)
+    }
+}
+
+/// Finds the class each path in the files stands for, and puts its own path in their place.
+fn resolve_classes(files: &mut [FileFacts], config: &Config) -> ClassNames {
+    let mut modules = FxHashMap::default();
+    let mut by_name = FxHashMap::<Sym, SmallVec<[Sym; 1]>>::default();
+    let mut defined = FxHashSet::default();
+    for (index, file) in files.iter().enumerate() {
+        modules.insert(file.module, index as u32);
+        for class in &file.classes {
+            if defined.insert(class.path) {
+                by_name.entry(class.name).or_default().push(class.path);
+            }
+        }
+    }
+    let imports = Imports { files, modules: &modules, defined: &defined };
+    let mut names = ClassNames::default();
+    let mut seen = FxHashSet::default();
+    for file in files.iter() {
+        for (path, known) in &file.paths {
+            let is_new = seen.insert((*path, known.is_bound));
+            if is_new && !defined.contains(path) {
+                let own = imports.class(*path, known).or_else(|| {
+                    // Nothing says which class it is, unless only one has its name.
+                    let is_lost = !known.is_bound || modules.contains_key(&known.parent);
+                    match by_name.get(&known.name).filter(|_| is_lost)?.as_slice() {
+                        [only] => Some(*only),
+                        _ => None,
+                    }
+                });
+                if let Some(own) = own
+                    && own != *path
+                {
+                    names.moved.insert(*path, own);
+                }
+            }
+            let own = names.at(*path);
+            if known.is_class && !defined.contains(&own) {
+                names.foreign.insert(own);
+            }
+        }
+    }
+    // What a rule names may be a class by a path that no file does.
+    for (path, parent, name) in config.forbidden.iter().filter_map(|named| named.class) {
+        let known = ClassPath { parent, name, is_bound: true, is_class: true };
+        if let Some(own) = imports.class(path, &known)
+            && own != path
+        {
+            names.moved.insert(path, own);
+        }
+    }
+    files.par_iter_mut().for_each(|file| {
+        file.types.iter_mut().for_each(|class| *class = names.at(*class));
+        for node in &mut file.nodes {
+            if let Node::Call(class) = node {
+                *class = names.at(*class);
+            }
+        }
+        for local in file.scopes.iter_mut().flat_map(|scope| &mut scope.locals) {
+            if let Local::Built(_, class) = local {
+                *class = names.at(*class);
+            }
+        }
+    });
+    for file in files.iter() {
+        for (class, entry) in &file.named {
+            let class = names.at(*class);
+            let known = names.named.entry(*entry).or_default();
+            if !known.contains(&class) {
+                known.push(class);
+            }
+        }
+    }
+    names
+}
+
+/// Follows a name through the modules that import it.
+struct Imports<'a> {
+    files: &'a [FileFacts],
+    modules: &'a FxHashMap<Sym, u32>,
+    defined: &'a FxHashSet<Sym>,
+}
+
+impl Imports<'_> {
+    /// The path of the class where it is defined, or where it is imported from out of the tree.
+    fn class(&self, path: Sym, known: &ClassPath) -> Option<Sym> {
+        if !known.is_bound {
+            return None;
+        }
+        // The paths to try, each the same name in one more module. A module can import everything
+        // from several, and they from it.
+        let mut paths: SmallVec<[(Sym, Sym, Sym); 4]> =
+            SmallVec::from_slice(&[(path, known.parent, known.name)]);
+        let mut next = 0;
+        while next < paths.len() {
+            let (path, parent, name) = paths[next];
+            next += 1;
+            if self.defined.contains(&path) {
+                return Some(path);
+            }
+            let Some(file) = self.modules.get(&parent) else {
+                // Out of the tree, where it is only known by this path.
+                if next > 1 {
+                    return Some(path);
+                }
+                continue;
+            };
+            let file = &self.files[*file as usize];
+            let mut add = |origin: Sym, name: Sym| {
+                let path = join(origin, name);
+                if !paths.iter().any(|(known, ..)| *known == path) {
+                    paths.push((path, origin, name));
+                }
+            };
+            if let Some(binding) = file.bindings.get(&name)
+                && let Some(imported) = binding.imported
+            {
+                add(binding.origin, imported);
+            } else {
+                file.stars
+                    .iter()
+                    .filter(|star| self.modules.contains_key(star))
+                    .for_each(|star| add(*star, name));
+            }
+        }
+        None
+    }
 }
 
 fn insert(types: &mut TypeSet, added: &[Sym]) {
@@ -94,42 +289,35 @@ fn insert(types: &mut TypeSet, added: &[Sym]) {
 }
 
 impl<'f> Tree<'f> {
-    fn new(files: &'f [FileFacts], config: &Config) -> Self {
+    fn new(files: &'f [FileFacts], names: ClassNames) -> Self {
         let mut tree = Tree {
             files,
             modules: FxHashMap::default(),
+            names,
             bases: FxHashMap::default(),
             subclasses: FxHashMap::default(),
             methods: FxHashMap::default(),
-            method_names: FxHashSet::default(),
+            definers: FxHashMap::default(),
+            families: FxHashMap::default(),
             self_attrs: FxHashMap::default(),
             attrs: FxHashMap::default(),
             keys: Vec::with_capacity(files.len()),
             nested: Vec::with_capacity(files.len()),
             defined_by: Vec::new(),
-            outside: FxHashMap::default(),
-            outside_functions: FxHashMap::default(),
+            outside: Outside::default(),
         };
         for (index, file) in files.iter().enumerate() {
             tree.modules.insert(file.module, index as u32);
-            for (name, bases) in &file.classes {
-                let known = tree.bases.entry(*name).or_default();
-                for base in file.types(*bases) {
-                    if !known.contains(base) {
+            for class in &file.classes {
+                let known = tree.bases.entry(class.path).or_default();
+                for base in file.types(class.bases) {
+                    if *base != class.path && !known.contains(base) {
                         known.push(*base);
-                        tree.subclasses.entry(*base).or_default().push(*name);
+                        tree.subclasses.entry(*base).or_default().push(class.path);
                     }
                 }
             }
-            for (name, mask) in &file.class_masks {
-                *tree.outside.entry(*name).or_default() |= mask;
-            }
             tree.define(index as u32, file);
-        }
-        for (name, mask) in &config.classes.exact {
-            if !tree.bases.contains_key(name) {
-                *tree.outside.entry(*name).or_default() |= mask;
-            }
         }
         for file in files {
             for attr in &file.attrs {
@@ -138,16 +326,96 @@ impl<'f> Tree<'f> {
                 insert(&mut tree.attrs.entry(attr.attr).or_default().types, types);
             }
         }
-        for ((_, attr), types) in &tree.self_attrs {
-            if types.is_empty() {
+        tree.families = tree.subclasses.keys().map(|class| (*class, OnceLock::new())).collect();
+        tree
+    }
+
+    /// Finds the attributes that hold a class rules name, on whichever class they are.
+    fn forbid_attrs(&mut self) {
+        if !self.outside.has_classes() {
+            return;
+        }
+        let mut is_named = FxHashMap::<Sym, bool>::default();
+        let mut cleared = FxHashSet::default();
+        let mut forbidden = FxHashMap::<Sym, Vec<TypeSet>>::default();
+        for ((_, attr), types) in &self.self_attrs {
+            if types.is_empty() || cleared.contains(attr) {
                 continue;
             }
-            let mask = outside_mask(&tree.outside, types);
-            if let Some(known) = tree.attrs.get_mut(attr) {
-                known.outside = Some(known.outside.map_or(mask, |outside| outside & mask));
+            let holds_one = types.iter().any(|class| {
+                *is_named.entry(*class).or_insert_with(|| {
+                    self.ancestors(*class).iter().any(|class| {
+                        self.outside.classes.contains_key(class)
+                            || self.outside.owners.contains(class)
+                    })
+                })
+            });
+            if holds_one {
+                let known = forbidden.entry(*attr).or_default();
+                if !known.contains(types) {
+                    known.push(types.clone());
+                }
+            } else {
+                cleared.insert(*attr);
+                forbidden.remove(attr);
             }
         }
-        tree
+        for (attr, types) in forbidden {
+            if let Some(known) = self.attrs.get_mut(&attr) {
+                known.forbidden = Some(types);
+            }
+        }
+    }
+
+    /// The rules that forbid calling a method of a class, if no function of the tree is it.
+    fn class_mask(&self, class: Sym, method: Sym, hits: &mut Hits) -> Mask {
+        if !self.outside.has_classes() {
+            return 0;
+        }
+        let mut mask = 0;
+        let mut classes: TypeSet = SmallVec::from_slice(&[class]);
+        let mut next = 0;
+        while next < classes.len() {
+            let class = classes[next];
+            next += 1;
+            mask |= self.outside.classes.get(&class).copied().unwrap_or(0);
+            if let Some(known) = self.outside.methods.get(&(class, method)) {
+                mask |= known;
+                hits.push(join(class, method));
+            }
+            if !self.methods.contains_key(&(class, method))
+                && let Some(bases) = self.bases.get(&class)
+            {
+                insert(&mut classes, bases);
+            }
+        }
+        mask
+    }
+
+    /// The definitions a method called on a class may run: its own or the nearest above it, and
+    /// those that override it below.
+    fn dispatched(&self, class: Sym, name: Sym) -> SmallVec<[Key; 2]> {
+        let mut keys = SmallVec::<[Key; 2]>::new();
+        let mut above: TypeSet = SmallVec::from_slice(&[class]);
+        let mut next = 0;
+        while next < above.len() {
+            let class = above[next];
+            next += 1;
+            if let Some(key) = self.methods.get(&(class, name)) {
+                keys.push(*key);
+            } else if let Some(bases) = self.bases.get(&class) {
+                insert(&mut above, bases);
+            }
+        }
+        let own = keys.len();
+        if let (Some(family), Some(definers)) = (self.below(class), self.definers.get(&name)) {
+            for (below, key) in definers {
+                if family.contains(below) && !keys[..own].contains(key) {
+                    keys.push(*key);
+                }
+            }
+        }
+        keys
     }
 
     fn define(&mut self, index: u32, file: &FileFacts) {
@@ -158,10 +426,10 @@ impl<'f> Tree<'f> {
             let next = self.defined_by.len() as Key;
             let key = match (scope.enclosing, scope.cls) {
                 (Some(enclosing), _) => *nested.entry((enclosing, scope.name)).or_insert(next),
-                (None, Some(cls)) => {
-                    self.method_names.insert(scope.name);
-                    *self.methods.entry((cls, scope.name)).or_insert(next)
-                }
+                (None, Some(cls)) => *self.methods.entry((cls, scope.name)).or_insert_with(|| {
+                    self.definers.entry(scope.name).or_default().push((cls, next));
+                    next
+                }),
                 (None, None) => *functions.entry(scope.name).or_insert(next),
             };
             if key == next {
@@ -186,16 +454,25 @@ impl<'f> Tree<'f> {
         found
     }
 
-    fn descendants(&self, cls: Sym) -> TypeSet {
-        let mut found: TypeSet = SmallVec::from_slice(&[cls]);
-        let mut next = 0;
-        while next < found.len() {
-            if let Some(subclasses) = self.subclasses.get(&found[next]) {
-                insert(&mut found, subclasses);
+    /// Every class below one, if there is any.
+    fn below(&self, class: Sym) -> Option<&FxHashSet<Sym>> {
+        let family = self.families.get(&class)?;
+        Some(family.get_or_init(|| {
+            let mut found = FxHashSet::default();
+            let mut next = vec![class];
+            while let Some(class) = next.pop() {
+                for below in self.subclasses.get(&class).into_iter().flatten() {
+                    if found.insert(*below) {
+                        next.push(*below);
+                    }
+                }
             }
-            next += 1;
-        }
-        found
+            found
+        }))
+    }
+
+    fn is_in_family(&self, class: Sym, of: Sym) -> bool {
+        class == of || self.below(of).is_some_and(|below| below.contains(&class))
     }
 
     /// The module-level function a name in a file refers to, following imports.
@@ -220,9 +497,8 @@ impl<'f> Tree<'f> {
     }
 }
 
-fn outside_mask(outside: &FxHashMap<Sym, Mask>, types: &[Sym]) -> Mask {
-    types.iter().fold(0, |mask, name| mask | outside.get(name).copied().unwrap_or(0))
-}
+/// Methods and functions out of the tree that a rule names and something calls, by path.
+type Hits = SmallVec<[Sym; 2]>;
 
 /// What one read reaches.
 #[derive(Default)]
@@ -230,6 +506,7 @@ struct Reached {
     keys: SmallVec<[Key; 4]>,
     /// The rules that forbid it outright, as a call out of the tree.
     outside: Mask,
+    hits: Hits,
 }
 
 /// Reads one file, remembering what classes it looks up.
@@ -238,8 +515,7 @@ struct Reader<'t, 'f> {
     index: u32,
     file: &'f FileFacts,
     ancestors: FxHashMap<Sym, TypeSet>,
-    families: FxHashMap<Sym, TypeSet>,
-    /// Keys of a method by the class it is called on, bases and subclasses included.
+    /// Keys of a method by the class it is called on.
     calls: FxHashMap<(Sym, Sym), SmallVec<[Key; 2]>>,
 }
 
@@ -250,7 +526,6 @@ impl<'t, 'f> Reader<'t, 'f> {
             index,
             file: &tree.files[index as usize],
             ancestors: FxHashMap::default(),
-            families: FxHashMap::default(),
             calls: FxHashMap::default(),
         }
     }
@@ -313,6 +588,9 @@ impl<'t, 'f> Reader<'t, 'f> {
             return self.known_types(node, locals);
         };
         let Some(anywhere) = self.tree.attrs.get(&attr) else { return TypeSet::new() };
+        if self.is_foreign(owner, locals) {
+            return self.known_types(node, locals);
+        }
         if let (Some(cls), true) = (cls, self.is_self(owner)) {
             let mut found = TypeSet::new();
             self.own_attr(cls, attr, &mut found);
@@ -328,6 +606,12 @@ impl<'t, 'f> Reader<'t, 'f> {
             && matches!(self.file.nodes[node as usize], Node::Name(name) if name == sym("self"))
     }
 
+    /// Whether a value is surely of classes out of the tree, whose attributes are not known.
+    fn is_foreign(&mut self, node: u32, locals: &Locals) -> bool {
+        let types = self.known_types(node, locals);
+        !types.is_empty() && types.iter().all(|class| self.tree.names.foreign.contains(class))
+    }
+
     /// Whether a class the value is known to have sets the attribute, to something untyped if the
     /// attribute has no known type.
     fn sets_attr(&mut self, owner: u32, attr: Sym, locals: &Locals) -> bool {
@@ -338,40 +622,57 @@ impl<'t, 'f> Reader<'t, 'f> {
         })
     }
 
-    /// The rules that forbid a call through a value, or through what it is an attribute of.
-    fn outside(&mut self, mut node: u32, locals: &Locals) -> Mask {
+    /// The rules that forbid calling a method of a value, or a call through what the value is an
+    /// attribute of.
+    fn outside(&mut self, mut node: u32, method: Sym, locals: &Locals, hits: &mut Hits) -> Mask {
+        let tree = self.tree;
         let mut mask = 0;
+        let mut called = method;
         while node != UNKNOWN {
             let types = self.known_types(node, locals);
-            mask |= outside_mask(&self.tree.outside, &types);
+            for class in &types {
+                mask |= tree.class_mask(*class, called, hits);
+            }
             let Node::Attr(owner, attr) = self.file.nodes[node as usize] else { break };
             if types.is_empty()
-                && let Some(anywhere) = self.tree.attrs.get(&attr).and_then(|attr| attr.outside)
-                && anywhere & !mask != 0
+                && let Some(known) = tree.attrs.get(&attr).and_then(|attr| attr.forbidden.as_ref())
                 && !self.sets_attr(owner, attr, locals)
+                && !self.is_foreign(owner, locals)
             {
-                mask |= anywhere;
+                let mut found = Hits::new();
+                let anywhere = known.iter().fold(Mask::MAX, |mask, types| {
+                    mask & types
+                        .iter()
+                        .fold(0, |mask, class| mask | tree.class_mask(*class, called, &mut found))
+                });
+                if anywhere != 0 {
+                    mask |= anywhere;
+                    hits.extend(found);
+                }
             }
             node = owner;
+            // Only what forbids every call through a class reaches past its own methods.
+            called = EMPTY;
         }
         mask
     }
 
+    /// The path of what a dotted name stands for, if an import binds its first part.
+    fn imported_path(&self, node: u32, locals: &Locals) -> Option<Sym> {
+        match self.file.nodes[node as usize] {
+            Node::Name(name) if !locals.contains_key(&name) => {
+                self.file.bindings.get(&name).map(|binding| binding.full)
+            }
+            Node::Attr(owner, attr) if owner != UNKNOWN => {
+                Some(join(self.imported_path(owner, locals)?, attr))
+            }
+            _ => None,
+        }
+    }
+
     fn method(&mut self, cls: Sym, name: Sym) -> &[Key] {
         let tree = self.tree;
-        let families = &mut self.families;
-        self.calls.entry((cls, name)).or_insert_with(|| {
-            families
-                .entry(cls)
-                .or_insert_with(|| {
-                    let mut family = tree.ancestors(cls);
-                    insert(&mut family, &tree.descendants(cls));
-                    family
-                })
-                .iter()
-                .filter_map(|member| tree.methods.get(&(*member, name)).copied())
-                .collect()
-        })
+        self.calls.entry((cls, name)).or_insert_with(|| tree.dispatched(cls, name))
     }
 
     fn reached(&mut self, read: &Ref, scope: u32, locals: &Locals) -> Reached {
@@ -382,23 +683,20 @@ impl<'t, 'f> Reader<'t, 'f> {
                 if owner == UNKNOWN {
                     return reached;
                 }
-                if tree.method_names.contains(&attr) {
+                if tree.definers.contains_key(&attr) {
                     let cls = self.file.scopes[scope as usize].cls;
                     for typed in self.possible_types(owner, cls, locals) {
                         reached.keys.extend_from_slice(self.method(typed, attr));
                     }
                 }
-                if read.called && !tree.outside.is_empty() {
-                    reached.outside |= self.outside(owner, locals);
+                if read.called && tree.outside.has_classes() {
+                    reached.outside |= self.outside(owner, attr, locals, &mut reached.hits);
                 }
-                if let Node::Name(module) = self.file.nodes[owner as usize]
-                    && let Some(binding) = self.file.bindings.get(&module)
-                    && !locals.contains_key(&module)
-                {
+                if let Some(origin) = self.imported_path(owner, locals) {
                     if read.called {
-                        reached.outside |= self.outside_function(binding.full, attr);
+                        self.outside_function(origin, attr, &mut reached);
                     }
-                    if let Some(origin) = tree.modules.get(&binding.full) {
+                    if let Some(origin) = tree.modules.get(&origin) {
                         let key = tree.function(*origin, attr);
                         if key != NO_KEY {
                             reached.keys.push(key);
@@ -406,27 +704,28 @@ impl<'t, 'f> Reader<'t, 'f> {
                     }
                 }
             }
-            Node::Name(name) if !locals.contains_key(&name) => {
-                let key = tree.function(self.index, name);
-                if key != NO_KEY {
+            Node::Name(name) => {
+                if let Some(key) = self.nested(scope, name) {
                     reached.keys.push(key);
-                }
-                if read.called
-                    && let Some(binding) = self.file.bindings.get(&name)
-                    && let Some(imported) = binding.imported
-                {
-                    reached.outside |= self.outside_function(binding.origin, imported);
-                }
-                let nested = &tree.nested[self.index as usize];
-                let mut around = Some(scope);
-                while let Some(enclosing) = around.filter(|_| !nested.is_empty()) {
-                    reached.keys.extend(nested.get(&(enclosing, name)).copied());
-                    around = self.file.scopes[enclosing as usize].enclosing;
+                } else if !locals.contains_key(&name) {
+                    let key = tree.function(self.index, name);
+                    if key != NO_KEY {
+                        reached.keys.push(key);
+                    }
+                    if read.called
+                        && let Some(binding) = self.file.bindings.get(&name)
+                        && let Some(imported) = binding.imported
+                    {
+                        self.outside_function(binding.origin, imported, &mut reached);
+                    }
                 }
             }
             _ => {}
         }
-        if read.idle {
+        if read.idle && read.spawned {
+            reached.outside = 0;
+        }
+        if read.idle || read.value {
             reached.keys.retain(|key| {
                 tree.defined_by[*key as usize].iter().any(|at| {
                     let scope = tree.scope(*at);
@@ -437,8 +736,55 @@ impl<'t, 'f> Reader<'t, 'f> {
         reached
     }
 
-    fn outside_function(&self, module: Sym, name: Sym) -> Mask {
-        self.tree.outside_functions.get(&(module, name)).copied().unwrap_or(0)
+    /// The function of this name defined in a function or in one around it.
+    fn nested(&self, scope: u32, name: Sym) -> Option<Key> {
+        let nested = &self.tree.nested[self.index as usize];
+        let mut around = (!nested.is_empty()).then_some(scope);
+        while let Some(scope) = around {
+            if let Some(key) = nested.get(&(scope, name)) {
+                return Some(*key);
+            }
+            let scope = &self.file.scopes[scope as usize];
+            if scope.params.iter().any(|param| param.name == name) {
+                return None;
+            }
+            around = scope.enclosing;
+        }
+        None
+    }
+
+    /// Adds the rules that forbid calling `owner.name`, a function of a module, a method of a class
+    /// or a class itself.
+    fn outside_function(&self, owner: Sym, name: Sym, reached: &mut Reached) {
+        let outside = &self.tree.outside;
+        if let Some(mask) = outside.functions.get(&(owner, name)) {
+            reached.outside |= mask;
+            reached.hits.push(join(owner, name));
+        }
+        let names = &self.tree.names;
+        if !outside.built.is_empty() {
+            let class = names.at(join(owner, name));
+            reached.outside |= outside.built.get(&class).copied().unwrap_or(0);
+        }
+        if outside.has_classes() {
+            reached.outside |= self.tree.class_mask(names.at(owner), name, &mut reached.hits);
+        }
+    }
+
+    /// Whether nothing says what a call is made on.
+    fn is_unresolved(&mut self, read: &Ref, locals: &Locals) -> bool {
+        match self.file.nodes[read.node as usize] {
+            Node::Attr(owner, _) => {
+                owner == UNKNOWN
+                    || self.imported_path(owner, locals).is_none()
+                        && !self.known_types(owner, locals).iter().any(|class| {
+                            self.tree.bases.contains_key(class)
+                                || self.tree.names.foreign.contains(class)
+                        })
+            }
+            Node::Name(name) => locals.contains_key(&name),
+            Node::Call(_) => false,
+        }
     }
 }
 
@@ -447,14 +793,17 @@ struct Edges {
     at: At,
     keys: Vec<Key>,
     outside: Mask,
+    hits: Hits,
 }
 
-pub(crate) fn link(files: &[FileFacts], config: &Config, rules: &[Rule]) -> Linked {
-    let mut tree = Tree::new(files, config);
+pub(crate) fn link(files: &mut [FileFacts], config: &Config, rules: &[Rule]) -> Linked {
+    let names = resolve_classes(files, config);
+    let files = &*files;
+    let mut tree = Tree::new(files, names);
     let mut linked = Linked::default();
     let mut seeds = vec![Vec::<Key>::new(); rules.len()];
-    named_functions(&mut tree, config, files, &mut seeds, &mut linked);
-    named_classes(&tree, config, &mut seeds);
+    let called = forbid(&mut tree, config, &mut seeds, &mut linked);
+    tree.forbid_attrs();
     let tree = tree;
 
     let edges: Vec<Edges> = (0..files.len() as u32)
@@ -464,13 +813,18 @@ pub(crate) fn link(files: &[FileFacts], config: &Config, rules: &[Rule]) -> Link
             (0..reader.file.scopes.len() as u32)
                 .map(|scope| {
                     let locals = reader.locals(scope);
-                    let mut edges =
-                        Edges { at: At { file: index, scope }, keys: Vec::new(), outside: 0 };
+                    let mut edges = Edges {
+                        at: At { file: index, scope },
+                        keys: Vec::new(),
+                        outside: 0,
+                        hits: Hits::new(),
+                    };
                     let range = reader.file.scopes[scope as usize].refs;
                     for read in reader.file.refs(scope, range) {
                         let reached = reader.reached(read, scope, &locals);
                         edges.keys.extend_from_slice(&reached.keys);
                         edges.outside |= reached.outside;
+                        edges.hits.extend(reached.hits);
                     }
                     edges.keys.sort_unstable();
                     edges.keys.dedup();
@@ -489,89 +843,178 @@ pub(crate) fn link(files: &[FileFacts], config: &Config, rules: &[Rule]) -> Link
     for mut one in per_rule {
         linked.violations.append(&mut one.violations);
         linked.stale.append(&mut one.stale);
+        linked.coverage.append(&mut one.coverage);
+    }
+    let hits: FxHashSet<Sym> = edges.iter().flat_map(|edge| &edge.hits).copied().collect();
+    for (entry, path) in called {
+        if !hits.contains(&path) {
+            let named = &config.forbidden[entry];
+            linked.coverage[named.rule].unmatched.push(named.written.clone());
+        }
     }
     linked
 }
 
-fn named_functions(
+/// Finds what each name a rule forbids stands for: functions of the tree, or calls out of it.
+///
+/// Returns the entries of `Config::forbidden` that stand only for one function or method out of the
+/// tree, with its path.
+fn forbid(
     tree: &mut Tree<'_>,
     config: &Config,
-    files: &[FileFacts],
     seeds: &mut [Vec<Key>],
     linked: &mut Linked,
-) {
-    if config.functions.is_empty() {
-        return;
-    }
+) -> Vec<(usize, Sym)> {
+    let files = tree.files;
     let tops: FxHashSet<Sym> = files.iter().map(|file| file.top).collect();
-    for named in &config.functions {
-        let key = if named.is_method {
-            tree.methods.get(&(named.owner, named.name)).copied()
-        } else {
-            tree.modules.get(&named.owner).and_then(|file| {
-                let scope = files[*file as usize].functions.get(&named.name)?;
-                Some(tree.keys[*file as usize][*scope as usize])
-            })
-        };
-        match key {
-            Some(key) => seeds[named.rule].push(key),
-            None if named.is_method || tops.contains(&named.top) => {
-                linked.unknown.push((named.rule, named.written.clone()));
+    let mut called = Vec::new();
+    for (entry, named) in config.forbidden.iter().enumerate() {
+        let bit = 1 << named.rule;
+        let seeds = &mut seeds[named.rule];
+        let before = seeds.len();
+        // The classes it names, or the class at the path it names, and the method of them.
+        let every: Vec<Sym> = tree.names.named.get(&(entry as u32)).cloned().unwrap_or_default();
+        let (classes, what) = match named.what {
+            What::Class(Class::Named) | What::EveryMethod(Class::Named) => (every, named.what),
+            What::Method(Class::Named, _) => (every, named.what),
+            What::Class(Class::At(path)) | What::EveryMethod(Class::At(path)) => {
+                (vec![tree.names.at(path)], named.what)
             }
-            None => {
-                let known = tree.outside_functions.entry((named.owner, named.name)).or_default();
-                *known |= 1 << named.rule;
-            }
-        }
-    }
-}
-
-/// Finds the methods through which each class a rule names leaves.
-///
-/// An abstract class leaves through its abstract methods, since what else it does is written in
-/// terms of them; any other class through its own async methods and its subclasses'.
-fn named_classes(tree: &Tree<'_>, config: &Config, seeds: &mut [Vec<Key>]) {
-    let mut wanted = FxHashMap::<Sym, Mask>::default();
-    for (name, mask) in &config.classes.exact {
-        if !tree.bases.contains_key(name) {
-            continue;
-        }
-        let is_abstract = tree.methods.iter().any(|((cls, _), key)| {
-            cls == name
-                && tree.defined_by[*key as usize].iter().any(|at| tree.scope(*at).is_abstract)
-        });
-        if is_abstract {
-            for ((cls, _), key) in &tree.methods {
-                let leaves = |at: &At| tree.scope(*at).is_abstract && tree.scope(*at).is_async;
-                if cls == name && tree.defined_by[*key as usize].iter().any(leaves) {
-                    push(seeds, *mask, *key);
+            What::Method(Class::At(path), _) => (vec![path], named.what),
+            What::Member { owner, name } => {
+                let path = tree.names.at(join(owner, name));
+                let class = tree.names.at(owner);
+                if tree.bases.contains_key(&path) {
+                    (vec![path], What::Class(Class::At(path)))
+                } else if tree.bases.contains_key(&class) {
+                    (vec![class], What::Method(Class::At(class), name))
+                } else if let Some(module) = tree.modules.get(&owner).copied() {
+                    let key = tree.function(module, name);
+                    if key != NO_KEY {
+                        seeds.push(key);
+                    } else if let Some(binding) = files[module as usize].bindings.get(&name)
+                        && let Some(imported) = binding.imported
+                        && !tree.modules.contains_key(&binding.origin)
+                    {
+                        let from = (binding.origin, imported);
+                        *tree.outside.functions.entry(from).or_default() |= bit;
+                    } else {
+                        let unknown = (named.rule, named.written.clone(), Unknown::NotDefined);
+                        linked.unknown.push(unknown);
+                    }
+                    continue;
+                } else if tops.contains(&named.top) {
+                    linked.unknown.push((named.rule, named.written.clone(), Unknown::NotDefined));
+                    continue;
+                } else {
+                    *tree.outside.functions.entry((owner, name)).or_default() |= bit;
+                    tree.outside.forbid_method(owner, name, bit);
+                    called.push((entry, join(owner, name)));
+                    continue;
                 }
             }
-        } else {
-            for cls in tree.descendants(*name) {
-                *wanted.entry(cls).or_default() |= mask;
+        };
+        let mut is_outside = false;
+        let mut unknown = None;
+        for class in classes.iter().copied() {
+            let is_defined = tree.bases.contains_key(&class);
+            match what {
+                What::Class(at) if !is_defined || named.is_glob => {
+                    is_outside = true;
+                    *tree.outside.classes.entry(class).or_default() |= bit;
+                    if let Class::At(_) = at {
+                        *tree.outside.built.entry(class).or_default() |= bit;
+                    }
+                }
+                What::Class(_) => {
+                    let before = seeds.len();
+                    leaving(tree, class, seeds);
+                    if seeds.len() == before {
+                        unknown = Some(Unknown::NoAsyncMethod);
+                    }
+                }
+                What::EveryMethod(_) => {
+                    is_outside = true;
+                    *tree.outside.classes.entry(class).or_default() |= bit;
+                    if is_defined {
+                        for ((cls, _), key) in &tree.methods {
+                            let at = tree.defined_by[*key as usize][0];
+                            if tree.is_in_family(*cls, class) && !tree.scope(at).is_dunder {
+                                seeds.push(*key);
+                            }
+                        }
+                    }
+                }
+                What::Method(_, name) if tree.methods.contains_key(&(class, name)) => {
+                    seeds.extend(tree.dispatched(class, name));
+                }
+                What::Method(_, name) => {
+                    let is_inherited = tree.ancestors(class).iter().any(|above| {
+                        !tree.bases.contains_key(above)
+                            || tree.methods.contains_key(&(*above, name))
+                    });
+                    if is_inherited {
+                        is_outside = true;
+                        tree.outside.forbid_method(class, name, bit);
+                        if let ([_], false) = (classes.as_slice(), is_defined) {
+                            called.push((entry, join(class, name)));
+                        }
+                    } else {
+                        unknown = Some(Unknown::NotDefined);
+                    }
+                }
+                What::Member { .. } => {}
             }
         }
-    }
-    if !wanted.is_empty() {
-        for ((cls, _), key) in &tree.methods {
-            if let Some(mask) = wanted.get(cls)
-                && tree.defined_by[*key as usize].iter().any(|at| tree.scope(*at).is_async)
-            {
-                push(seeds, *mask, *key);
+        let is_known =
+            |class: &Sym| tree.bases.contains_key(class) || tree.names.foreign.contains(class);
+        if seeds.len() > before {
+            continue;
+        }
+        match unknown {
+            // A glob names whatever there is.
+            Some(_) if named.is_glob => {}
+            Some(why) if !is_outside => {
+                linked.unknown.push((named.rule, named.written.clone(), why));
             }
+            _ if !classes.iter().any(is_known) => {
+                if matches!(what, What::Class(Class::At(_)) | What::EveryMethod(Class::At(_)))
+                    && tops.contains(&named.top)
+                {
+                    linked.unknown.push((named.rule, named.written.clone(), Unknown::NotDefined));
+                } else {
+                    // No file names it, so nothing can call it.
+                    called.push((entry, EMPTY));
+                }
+            }
+            _ => {}
         }
     }
     for keys in seeds {
         keys.sort_unstable();
         keys.dedup();
     }
+    called
 }
 
-fn push(seeds: &mut [Vec<Key>], mask: Mask, key: Key) {
-    for (rule, keys) in seeds.iter_mut().enumerate() {
-        if mask & (1 << rule) != 0 {
-            keys.push(key);
+/// Finds the methods through which a class of the tree leaves.
+///
+/// An abstract class leaves through its abstract methods, since what else it does is written in
+/// terms of them; any other class through its own async methods and its subclasses'.
+fn leaving(tree: &Tree<'_>, class: Sym, seeds: &mut Vec<Key>) {
+    let scopes = |key: Key| tree.defined_by[key as usize].iter().map(|at| tree.scope(*at));
+    let is_abstract = tree
+        .methods
+        .iter()
+        .any(|((cls, _), key)| *cls == class && scopes(*key).any(|scope| scope.is_abstract));
+    for ((cls, name), key) in &tree.methods {
+        let is_kin = if is_abstract { *cls == class } else { tree.is_in_family(*cls, class) };
+        let leaves = is_kin
+            && scopes(*key).any(|scope| scope.is_async && (scope.is_abstract || !is_abstract));
+        if leaves && is_abstract {
+            seeds.extend(tree.dispatched(*cls, *name));
+        } else if leaves {
+            seeds.push(*key);
         }
     }
 }
@@ -614,9 +1057,16 @@ enum Reach {
     No,
     /// The rule names it.
     Named,
-    /// Its body makes a call out of the tree.
+    /// The body with these edges makes a call out of the tree.
     Outside(u32),
-    Through(Key),
+    /// The body with these edges calls another function that does.
+    Through(u32, Key),
+}
+
+struct Reaches {
+    how: Vec<Reach>,
+    /// How many functions the call goes through.
+    steps: Vec<u32>,
 }
 
 fn check(
@@ -646,67 +1096,106 @@ fn check(
         }
     }
     let is_excepted = |at: At| excepted.get(&(at.file, at.scope)).copied();
+    let key_of = |at: At| tree.keys[at.file as usize][at.scope as usize];
 
-    let mut reach = vec![Reach::No; tree.defined_by.len()];
+    // Exceptions that keep a call from being followed, with the function they are for.
+    let mut blocked = Vec::<(usize, Key)>::new();
+    let size = tree.defined_by.len();
+    let mut reach = Reaches { how: vec![Reach::No; size], steps: vec![0; size] };
     let mut to_visit = VecDeque::new();
     for key in seeds {
-        reach[*key as usize] = Reach::Named;
-        to_visit.push_back(*key);
+        match tree.defined_by[*key as usize].iter().find_map(|at| is_excepted(*at)) {
+            Some(exception) => blocked.push((exception, *key)),
+            None => {
+                reach.how[*key as usize] = Reach::Named;
+                to_visit.push_back(*key);
+            }
+        }
     }
     for (index, edge) in edges.iter().enumerate() {
-        if edge.outside & bit != 0 && is_excepted(edge.at).is_none() {
-            let key = tree.keys[edge.at.file as usize][edge.at.scope as usize];
-            if reach[key as usize] == Reach::No {
-                reach[key as usize] = Reach::Outside(index as u32);
+        if edge.outside & bit != 0 {
+            let key = key_of(edge.at);
+            if let Some(exception) = is_excepted(edge.at) {
+                blocked.push((exception, key));
+            } else if reach.how[key as usize] == Reach::No {
+                reach.how[key as usize] = Reach::Outside(index as u32);
                 to_visit.push_back(key);
             }
         }
     }
     while let Some(key) = to_visit.pop_front() {
-        for dependent in dependents.of(key) {
-            let at = edges[*dependent as usize].at;
-            let dependent = tree.keys[at.file as usize][at.scope as usize];
-            if reach[dependent as usize] == Reach::No && is_excepted(at).is_none() {
-                reach[dependent as usize] = Reach::Through(key);
+        for index in dependents.of(key) {
+            let at = edges[*index as usize].at;
+            let dependent = key_of(at);
+            if let Some(exception) = is_excepted(at) {
+                blocked.push((exception, dependent));
+            } else if reach.how[dependent as usize] == Reach::No {
+                reach.how[dependent as usize] = Reach::Through(*index, key);
+                reach.steps[dependent as usize] = reach.steps[key as usize] + 1;
                 to_visit.push_back(dependent);
             }
         }
     }
+    blocked.sort_unstable();
+    blocked.dedup();
+    // For each of those exceptions, the functions that would reach a forbidden call without it.
+    let mut spared = FxHashMap::<Key, SmallVec<[usize; 1]>>::default();
+    for (exception, key) in blocked {
+        let mut to_visit = vec![key];
+        while let Some(key) = to_visit.pop() {
+            let known = spared.entry(key).or_default();
+            if !known.contains(&exception) {
+                known.push(exception);
+                let callers = dependents.of(key).iter();
+                to_visit.extend(callers.map(|index| key_of(edges[*index as usize].at)));
+            }
+        }
+    }
 
-    let found: Vec<(RawViolation, Option<usize>)> = edges
+    #[derive(Default)]
+    struct Found {
+        violations: Vec<(RawViolation, Option<usize>)>,
+        needed: Vec<usize>,
+        coverage: Coverage,
+    }
+    let found: Vec<Found> = edges
         .par_iter()
-        .filter(|edge| {
-            edge.outside & bit != 0 || edge.keys.iter().any(|key| reach[*key as usize] != Reach::No)
-        })
-        .flat_map_iter(|edge| {
+        .filter(|edge| tree.scope(edge.at).holds.iter().any(|hold| hold.mask & bit != 0))
+        .map(|edge| {
             let at = edge.at;
-            let scope = tree.scope(at);
-            let mut held = Vec::new();
-            if scope.takes & bit != 0 {
-                held.push((scope.refs, scope.at));
-            } else {
-                held.extend(
-                    scope
-                        .holds
-                        .iter()
-                        .filter(|hold| hold.mask & bit != 0)
-                        .map(|hold| (hold.refs, hold.at)),
-                );
-            }
-            let mut found = Vec::new();
-            if held.is_empty() {
-                return found;
-            }
+            let mut found = Found::default();
+            let mut holds: Vec<_> =
+                tree.scope(at).holds.iter().filter(|hold| hold.mask & bit != 0).collect();
+            found.coverage.held = holds.len();
+            // The outermost first, since it is held the longest.
+            holds.sort_by_key(|hold| (hold.refs.0, std::cmp::Reverse(hold.refs.1), hold.at));
             let mut reader = Reader::new(tree, at.file);
             let locals = reader.locals(at.scope);
-            for (range, held_at) in held {
-                for read in reader.file.refs(at.scope, range) {
+            let mut seen = FxHashSet::default();
+            for hold in holds {
+                for read in reader.file.refs(at.scope, hold.refs) {
+                    if !seen.insert((read.node, read.start, read.end)) {
+                        continue;
+                    }
                     let reached = reader.reached(read, at.scope, &locals);
-                    let through =
-                        reached.keys.iter().find(|key| reach[**key as usize] != Reach::No);
+                    for key in &reached.keys {
+                        found.needed.extend(spared.get(key).into_iter().flatten());
+                    }
+                    if read.called {
+                        found.coverage.calls += 1;
+                        let is_lost = reached.keys.is_empty()
+                            && reached.outside == 0
+                            && reader.is_unresolved(read, &locals);
+                        found.coverage.unresolved += usize::from(is_lost);
+                    }
+                    let nearest = reached
+                        .keys
+                        .iter()
+                        .filter(|key| reach.how[**key as usize] != Reach::No)
+                        .min_by_key(|key| reach.steps[**key as usize]);
                     let via = if reached.outside & bit != 0 {
                         Vec::new()
-                    } else if let Some(key) = through {
+                    } else if let Some(key) = nearest {
                         path(tree, edges, &reach, *key, bit)
                     } else {
                         continue;
@@ -716,10 +1205,10 @@ fn check(
                         file: at.file as usize,
                         scope: at.scope as usize,
                         call: (read.start, read.end),
-                        held_at,
+                        held_at: hold.at,
                         via,
                     };
-                    found.push((violation, is_excepted(at)));
+                    found.violations.push((violation, is_excepted(at)));
                 }
             }
             found
@@ -727,14 +1216,24 @@ fn check(
         .collect();
 
     let mut linked = Linked::default();
-    for (violation, exception) in found {
-        match exception {
-            Some(index) => exceptions[index].1 = true,
-            None => linked.violations.push(violation),
+    let mut coverage = Coverage::default();
+    for one in found {
+        coverage.held += one.coverage.held;
+        coverage.calls += one.coverage.calls;
+        coverage.unresolved += one.coverage.unresolved;
+        for index in one.needed {
+            exceptions[index].1 = true;
+        }
+        for (violation, exception) in one.violations {
+            match exception {
+                Some(index) => exceptions[index].1 = true,
+                None => linked.violations.push(violation),
+            }
         }
     }
-    for (name, (defined, violates)) in rule.exceptions.iter().zip(exceptions) {
-        if !violates {
+    linked.coverage.push(coverage);
+    for (name, (defined, is_needed)) in rule.exceptions.iter().zip(exceptions) {
+        if !is_needed {
             linked.stale.push((rule_index, name.clone(), defined));
         }
     }
@@ -742,15 +1241,24 @@ fn check(
 }
 
 /// The functions from `key` to the forbidden call, which comes last.
-fn path(tree: &Tree<'_>, edges: &[Edges], reach: &[Reach], mut key: Key, bit: Mask) -> Vec<Step> {
+fn path(
+    tree: &Tree<'_>,
+    edges: &[Edges],
+    reach: &Reaches,
+    mut key: Key,
+    bit: Mask,
+) -> Vec<RawStep> {
     let mut steps = Vec::new();
+    let step = |at: At| RawStep::Function { file: at.file as usize, scope: at.scope as usize };
     loop {
-        let at = tree.defined_by[key as usize][0];
-        steps.push(Step::Function { file: at.file as usize, scope: at.scope as usize });
-        match reach[key as usize] {
-            Reach::Through(next) => key = next,
+        match reach.how[key as usize] {
+            Reach::Through(edge, next) => {
+                steps.push(step(edges[edge as usize].at));
+                key = next;
+            }
             Reach::Outside(edge) => {
                 let at = edges[edge as usize].at;
+                steps.push(step(at));
                 let mut reader = Reader::new(tree, at.file);
                 let locals = reader.locals(at.scope);
                 let range = tree.scope(at).refs;
@@ -760,11 +1268,14 @@ fn path(tree: &Tree<'_>, edges: &[Edges], reach: &[Reach], mut key: Key, bit: Ma
                     .find(|read| reader.reached(read, at.scope, &locals).outside & bit != 0);
                 if let Some(call) = call {
                     let range = (call.start, call.end);
-                    steps.push(Step::Text { file: at.file as usize, range });
+                    steps.push(RawStep::Text { file: at.file as usize, range });
                 }
                 return steps;
             }
-            Reach::No | Reach::Named => return steps,
+            Reach::No | Reach::Named => {
+                steps.push(step(tree.defined_by[key as usize][0]));
+                return steps;
+            }
         }
     }
 }

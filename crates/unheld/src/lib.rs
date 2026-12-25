@@ -4,20 +4,23 @@
 //! use unheld::{Held, Rule, check};
 //!
 //! let rule = Rule {
+//!     id: "no-slow-call".into(),
 //!     held: Held {
 //!         opened_by: vec!["*_session".into()],
 //!         passed_as: vec!["session".into(), "AsyncSession".into()],
+//!         released_by: vec!["commit".into()],
 //!     },
 //!     forbids: vec!["Mailer".into(), "httpx.get".into()],
 //!     exceptions: vec![],
 //! };
-//! let report = check("src".as_ref(), &["src/app.py".into()], &[rule])?;
+//! let report = check(&["src".into()], &["src/app.py".into()], &[rule])?;
 //! # Ok::<(), unheld::Error>(())
 //! ```
 
 mod config;
 mod facts;
 mod link;
+mod roots;
 mod sym;
 
 use std::path::{Path, PathBuf};
@@ -30,7 +33,9 @@ use rustc_hash::FxHashMap;
 use config::Config;
 pub use config::{Error, Held, Rule};
 use facts::{FileFacts, extract};
-use link::Step;
+use link::RawStep;
+pub use link::{Coverage, Unknown};
+use roots::Suggested;
 
 /// A forbidden call made while something is held.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,6 +44,8 @@ pub struct Violation {
     pub rule: usize,
     pub path: PathBuf,
     pub line: usize,
+    /// The module of the function that makes it.
+    pub module: String,
     /// The function that makes it, as `Class.method`.
     pub function: String,
     /// The call as written, such as `self._sync`.
@@ -47,7 +54,16 @@ pub struct Violation {
     pub held_from: usize,
     /// The functions the call goes through to reach a forbidden one, which comes last. Empty
     /// when the call is itself forbidden.
-    pub via: Vec<String>,
+    pub via: Vec<Step>,
+}
+
+/// A function on the way to a forbidden call, or the call itself.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Step {
+    pub name: String,
+    pub path: PathBuf,
+    /// Where the function is defined, or where a call out of the checked files is made.
+    pub line: usize,
 }
 
 /// An exception with nothing left to except.
@@ -59,17 +75,28 @@ pub struct StaleException {
     pub is_defined: bool,
 }
 
-/// A function or method a rule names that its package or class does not define.
+/// A name a rule forbids that stands for nothing in the package or class it is in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnknownName {
     pub rule: usize,
     pub name: String,
+    pub why: Unknown,
+}
+
+/// A root most imports do not resolve from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrongRoot {
+    pub suggested: PathBuf,
+    /// How many imports would resolve from it.
+    pub imports: usize,
 }
 
 /// A file left out because it does not parse.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkippedFile {
     pub path: PathBuf,
+    /// The line that does not parse.
+    pub line: Option<usize>,
     pub reason: String,
 }
 
@@ -78,13 +105,26 @@ pub struct Report {
     pub violations: Vec<Violation>,
     pub stale_exceptions: Vec<StaleException>,
     pub unknown_names: Vec<UnknownName>,
+    pub wrong_root: Option<WrongRoot>,
     pub skipped: Vec<SkippedFile>,
+    /// What each rule looked at.
+    pub coverage: Vec<Coverage>,
 }
 
-/// Checks `paths`, Python files imported from the directory `root`, against every rule.
-pub fn check(root: &Path, paths: &[PathBuf], rules: &[Rule]) -> Result<Report, Error> {
+/// Checks `paths`, Python files imported from the directories `roots`, against every rule.
+pub fn check(roots: &[PathBuf], paths: &[PathBuf], rules: &[Rule]) -> Result<Report, Error> {
     let config = Config::new(rules)?;
-    pool().install(|| run(root, paths, rules, &config))
+    if roots.is_empty() {
+        return Err(Error::Config("no root to import from".to_owned()));
+    }
+    if paths.is_empty() {
+        return Err(Error::Config("no files to check".to_owned()));
+    }
+    // What is reported must not depend on the order the files are given in.
+    let mut paths = paths.to_vec();
+    paths.sort_unstable();
+    paths.dedup();
+    pool().install(|| run(roots, &paths, rules, &config))
 }
 
 /// Threads with room for the deepest expression the parser accepts.
@@ -100,31 +140,64 @@ fn pool() -> &'static rayon::ThreadPool {
 }
 
 enum Read {
-    Facts(Box<FileFacts>, usize),
+    /// What a file says, with its place in the paths and the root it is in.
+    Facts(Box<FileFacts>, usize, usize),
     Skipped(SkippedFile),
 }
 
-fn run(root: &Path, paths: &[PathBuf], rules: &[Rule], config: &Config) -> Result<Report, Error> {
-    let real_root = root.canonicalize().map_err(|error| Error::Io(root.to_owned(), error))?;
+/// A directory modules are imported from, as given and with no symlink in it.
+struct Root {
+    given: PathBuf,
+    real: PathBuf,
+}
+
+fn run(
+    roots: &[PathBuf],
+    paths: &[PathBuf],
+    rules: &[Rule],
+    config: &Config,
+) -> Result<Report, Error> {
+    let roots = roots
+        .iter()
+        .map(|given| match given.canonicalize() {
+            Ok(real) => Ok(Root { given: given.clone(), real }),
+            Err(error) => Err(Error::Io(given.clone(), error)),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let read = paths
         .par_iter()
         .enumerate()
-        .map(|(index, path)| read_file(index, path, root, &real_root, config))
+        .map(|(index, path)| read_file(index, path, &roots, config))
         .collect::<Result<Vec<_>, _>>()?;
     let mut report = Report::default();
     let mut files = Vec::with_capacity(read.len());
     let mut file_paths = Vec::with_capacity(read.len());
+    let mut root_of = Vec::with_capacity(read.len());
     for one in read {
         match one {
-            Read::Facts(facts, index) => {
+            Read::Facts(facts, index, root) => {
                 files.push(*facts);
                 file_paths.push(&paths[index]);
+                root_of.push(root);
             }
             Read::Skipped(skipped) => report.skipped.push(skipped),
         }
     }
 
-    let linked = link::link(&files, config, rules);
+    let names: Vec<_> = roots.iter().map(|root| roots::name_of(&root.real)).collect();
+    report.wrong_root = roots::suggest(&files, &names, &root_of).map(|(imports, suggested)| {
+        let suggested = match suggested {
+            Suggested::Below(root, prefix) => {
+                roots[root].given.join(prefix.replace('.', std::path::MAIN_SEPARATOR_STR))
+            }
+            Suggested::Above(root) => {
+                roots[root].real.parent().unwrap_or(&roots[root].real).to_owned()
+            }
+        };
+        WrongRoot { suggested, imports }
+    });
+
+    let linked = link::link(&mut files, config, rules);
     let mut sources = Sources { paths: &file_paths, read: FxHashMap::default() };
     for found in linked.violations {
         let scope = &files[found.file].scopes[found.scope];
@@ -133,15 +206,26 @@ fn run(root: &Path, paths: &[PathBuf], rules: &[Rule], config: &Config) -> Resul
         let via = found
             .via
             .into_iter()
-            .map(|step| match step {
-                Step::Function { file, scope } => Ok(files[file].scopes[scope].qualname.clone()),
-                Step::Text { file, range } => Ok(sources.at(file, range)?.1),
+            .map(|step| {
+                let (file, name, line) = match step {
+                    RawStep::Function { file, scope } => {
+                        let scope = &files[file].scopes[scope];
+                        let (line, _) = sources.at(file, (scope.at, scope.at))?;
+                        (file, scope.qualname.clone(), line)
+                    }
+                    RawStep::Text { file, range } => {
+                        let (line, text) = sources.at(file, range)?;
+                        (file, text, line)
+                    }
+                };
+                Ok(Step { name, path: file_paths[file].clone(), line })
             })
             .collect::<Result<_, Error>>()?;
         report.violations.push(Violation {
             rule: found.rule,
             path: file_paths[found.file].clone(),
             line,
+            module: files[found.file].module_name.clone(),
             function: scope.qualname.clone(),
             call,
             held_from,
@@ -155,41 +239,63 @@ fn run(root: &Path, paths: &[PathBuf], rules: &[Rule], config: &Config) -> Resul
         .into_iter()
         .map(|(rule, function, is_defined)| StaleException { rule, function, is_defined })
         .collect();
-    report.unknown_names =
-        linked.unknown.into_iter().map(|(rule, name)| UnknownName { rule, name }).collect();
+    report.unknown_names = linked
+        .unknown
+        .into_iter()
+        .map(|(rule, name, why)| UnknownName { rule, name, why })
+        .collect();
+    report.coverage = linked.coverage;
+    for (names, found) in [
+        (&config.openers, files.iter().map(|file| &file.openers).collect::<Vec<_>>()),
+        (&config.parameters, files.iter().map(|file| &file.parameters).collect()),
+        (&config.held_types, files.iter().map(|file| &file.held_types).collect()),
+    ] {
+        for (index, (rule, name)) in names.listed.iter().enumerate() {
+            if !found.iter().any(|found| found.contains(&(index as u32))) {
+                report.coverage[*rule].unmatched.push(name.clone());
+            }
+        }
+    }
     Ok(report)
 }
 
-fn read_file(
-    index: usize,
-    path: &Path,
-    root: &Path,
-    real_root: &Path,
-    config: &Config,
-) -> Result<Read, Error> {
+fn read_file(index: usize, path: &Path, roots: &[Root], config: &Config) -> Result<Read, Error> {
     let io = |error| Error::Io(path.to_owned(), error);
-    let skipped = |reason: String| Read::Skipped(SkippedFile { path: path.to_owned(), reason });
     let bytes = std::fs::read(path).map_err(io)?;
     let Ok(source) = String::from_utf8(bytes) else {
-        return Ok(skipped("not UTF-8".to_owned()));
+        let reason = "not UTF-8".to_owned();
+        return Ok(Read::Skipped(SkippedFile { path: path.to_owned(), line: None, reason }));
     };
-    let relative = match path.strip_prefix(root).or_else(|_| path.strip_prefix(real_root)) {
-        Ok(relative) => relative.to_owned(),
-        Err(_) => {
-            let real = path.canonicalize().map_err(io)?;
-            let relative = real.strip_prefix(real_root).map_err(|_| {
-                Error::Config(format!("{} is not under {}", path.display(), root.display()))
-            })?;
-            relative.to_owned()
-        }
+    // The innermost root it is in.
+    let within = |path: &Path| {
+        roots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, root)| {
+                let relative =
+                    path.strip_prefix(&root.given).or_else(|_| path.strip_prefix(&root.real));
+                Some((relative.ok()?.to_owned(), index))
+            })
+            .min_by_key(|(relative, _)| relative.components().count())
+    };
+    let (relative, root) = match within(path) {
+        Some(found) => found,
+        None => within(&path.canonicalize().map_err(io)?).ok_or_else(|| {
+            let given: Vec<_> = roots.iter().map(|root| root.given.display().to_string()).collect();
+            Error::Config(format!("{} is not under {}", path.display(), given.join(" or ")))
+        })?,
     };
     let (module, is_package) = module_name(&relative);
     Ok(match parse_module(&source) {
         Ok(parsed) => {
             let facts = extract(config, module, is_package, parsed.suite(), source.len());
-            Read::Facts(Box::new(facts), index)
+            Read::Facts(Box::new(facts), index, root)
         }
-        Err(error) => skipped(error.to_string()),
+        Err(error) => Read::Skipped(SkippedFile {
+            path: path.to_owned(),
+            line: Some(Source::new(source).line(error.location.start().to_usize())),
+            reason: error.error.to_string(),
+        }),
     })
 }
 
@@ -207,10 +313,29 @@ fn module_name(relative: &Path) -> (String, bool) {
     (parts.join("."), is_package)
 }
 
+/// A file's text, and where its lines start.
+struct Source {
+    text: String,
+    lines: Vec<usize>,
+}
+
+impl Source {
+    fn new(text: String) -> Self {
+        let ends = text.bytes().enumerate().filter(|(_, byte)| *byte == b'\n');
+        let lines = std::iter::once(0).chain(ends.map(|(end, _)| end + 1)).collect();
+        Source { text, lines }
+    }
+
+    /// The line a position is on, from 1.
+    fn line(&self, at: usize) -> usize {
+        self.lines.partition_point(|start| *start <= at)
+    }
+}
+
 /// Sources read again, only for the files with something to report.
 struct Sources<'p> {
     paths: &'p [&'p PathBuf],
-    read: FxHashMap<usize, String>,
+    read: FxHashMap<usize, Source>,
 }
 
 impl Sources<'_> {
@@ -220,15 +345,13 @@ impl Sources<'_> {
             std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
             std::collections::hash_map::Entry::Vacant(unread) => {
                 let path = self.paths[file];
-                let source = std::fs::read_to_string(path)
+                let text = std::fs::read_to_string(path)
                     .map_err(|error| Error::Io(path.clone(), error))?;
-                unread.insert(source)
+                unread.insert(Source::new(text))
             }
         };
         let (start, end) = (range.0 as usize, range.1 as usize);
-        let before = source.get(..start).unwrap_or(source);
-        let line = before.bytes().filter(|byte| *byte == b'\n').count() + 1;
-        let text = source.get(start..end).unwrap_or("");
-        Ok((line, text.split_whitespace().collect::<Vec<_>>().join(" ")))
+        let text = source.text.get(start..end).unwrap_or("");
+        Ok((source.line(start), text.split_whitespace().collect::<Vec<_>>().join(" ")))
     }
 }
