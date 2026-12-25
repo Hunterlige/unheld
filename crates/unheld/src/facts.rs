@@ -5,7 +5,8 @@ use std::collections::VecDeque;
 use ruff_python_ast::visitor::{Visitor, walk_except_handler, walk_expr, walk_pattern, walk_stmt};
 use ruff_python_ast::{
     BoolOp, Comprehension, Decorator, ExceptHandler, Expr, ExprCall, ExprContext, ExprLambda,
-    Parameters, Pattern, Stmt, StmtClassDef, StmtFunctionDef,
+    Operator, Parameters, Pattern, PatternOrKeyword, Stmt, StmtClassDef, StmtFunctionDef,
+    TypeParams,
 };
 use ruff_python_parser::parse_expression;
 use ruff_text_size::Ranged;
@@ -22,6 +23,36 @@ pub(crate) struct Types {
     end: u32,
 }
 
+impl Types {
+    pub fn range(self) -> std::ops::Range<usize> {
+        self.start as usize..self.end as usize
+    }
+}
+
+/// A class as an annotation names it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Written {
+    pub class: Sym,
+    /// Whether it is the class itself, as in `type[Client]`.
+    pub is_class: bool,
+    /// What it is given, as `Client` in `list[Client]`: a run of `FileFacts::args`.
+    pub args: (u32, u32),
+}
+
+impl Written {
+    fn of(class: Sym) -> Self {
+        Written { class, is_class: false, args: (0, 0) }
+    }
+}
+
+/// A name that stands for other types: a type variable for those it is bound to, or an alias.
+#[derive(Debug)]
+pub(crate) struct Stand {
+    pub path: Sym,
+    pub types: Types,
+    pub is_variable: bool,
+}
+
 pub(crate) const UNKNOWN: u32 = u32::MAX;
 
 /// An expression, as far as its type can be told.
@@ -36,6 +67,26 @@ pub(crate) enum Node {
     Super,
     /// One node or the other.
     Either(u32, u32),
+    /// What waiting for a node gives.
+    Await(u32),
+    /// What going through a node gives.
+    Item(u32),
+    /// What a node has at a key, which may be this number.
+    Index(u32, u32),
+    /// What unpacking a node gives at a position.
+    Part(u32, u32),
+    /// A list of a node.
+    List(u32),
+    /// A dictionary to a node.
+    Dict(u32),
+    /// A tuple of a run of `FileFacts::items`.
+    Tuple(u32, u32),
+    /// A value of the types it is cast to.
+    Cast(Types),
+    /// A node that matches a class pattern, by the path of the class.
+    Matched(Sym, u32),
+    /// What a class pattern finds at a position of what matches it.
+    Field(u32, u32),
 }
 
 /// A name or attribute read in a function.
@@ -168,6 +219,10 @@ pub(crate) struct ClassDef {
     pub path: Sym,
     pub name: Sym,
     pub bases: Types,
+    /// Its type variables.
+    pub params: Vec<Sym>,
+    /// What a pattern finds by position.
+    pub fields: Vec<Sym>,
 }
 
 #[derive(Debug)]
@@ -203,7 +258,10 @@ pub(crate) struct FileFacts {
     pub module: Sym,
     pub module_name: String,
     pub top: Sym,
-    pub types: Vec<Sym>,
+    pub types: Vec<Written>,
+    pub args: Vec<Types>,
+    pub stands: Vec<Stand>,
+    pub items: Vec<u32>,
     pub nodes: Vec<Node>,
     pub refs: Vec<Ref>,
     pub handed: Vec<Handed>,
@@ -229,7 +287,7 @@ pub(crate) struct FileFacts {
 
 impl FileFacts {
     #[inline]
-    pub fn types(&self, types: Types) -> &[Sym] {
+    pub fn types(&self, types: Types) -> &[Written] {
         &self.types[types.start as usize..types.end as usize]
     }
 
@@ -273,6 +331,8 @@ pub(crate) fn extract(
         renamed_from: 0,
         package: String::new(),
         tasks: Vec::new(),
+        variables: Vec::new(),
+        nesting: 0,
     };
     extractor.scan(is_package, body);
     extractor.body(body, None, "");
@@ -309,6 +369,10 @@ struct Extractor<'c> {
     package: String,
     /// The refs handed as they are to a task.
     tasks: Vec<u32>,
+    /// The type variables of the classes and functions being read, by name.
+    variables: Vec<(Sym, Sym)>,
+    /// How many annotations the one being read is in.
+    nesting: usize,
 }
 
 /// What becomes of the expression being read.
@@ -467,6 +531,13 @@ impl Extractor<'_> {
                         let name = sym(function.name.as_str());
                         bodies.push_back((&function.body, join(prefix, name), true));
                     }
+                    _ if prefix == self.facts.module
+                        && !is_inner
+                        && stands(statement).is_some() =>
+                    {
+                        let name = stands(statement).map_or(EMPTY, |(name, _)| sym(name));
+                        self.local_classes.entry(name).or_insert(join(prefix, name));
+                    }
                     _ => each_block(statement, &mut |block| {
                         bodies.push_front((block, prefix, is_inner))
                     }),
@@ -592,6 +663,12 @@ impl Extractor<'_> {
         let name = *parts.last()?;
         let is_class = is_class || is_class_name(name);
         let first = sym(parts[0]);
+        if let ([_], true) = (parts.as_slice(), is_whole)
+            && let Some((_, variable)) =
+                self.variables.iter().rev().find(|(name, _)| *name == first)
+        {
+            return Some(*variable);
+        }
         let named = self.name(parts[0]);
         let binding = self.facts.bindings.get(&named).filter(|_| is_whole).copied();
         // A class in another one, or in a function, does not hide what the module imports.
@@ -647,6 +724,18 @@ impl Extractor<'_> {
     fn body(&mut self, body: &[Stmt], cls: Option<Sym>, prefix: &str) {
         let current = self.current.take();
         for statement in body {
+            if let (None, false, Some((name, stand))) =
+                (cls, self.inside_function, stands(statement))
+            {
+                let path = join(self.facts.module, sym(name));
+                match stand {
+                    StandsFor::Bound(bound) => self.variable(path, bound),
+                    StandsFor::Type(given) => {
+                        let types = self.type_names(Some(given));
+                        self.facts.stands.push(Stand { path, types, is_variable: false });
+                    }
+                }
+            }
             match statement {
                 Stmt::ClassDef(class) => {
                     self.class(class, prefix);
@@ -712,9 +801,72 @@ impl Extractor<'_> {
                 let nodes = vec![self.node(&choice.body), self.node(&choice.orelse)];
                 return self.either(nodes);
             }
+            Expr::Subscript(subscript) => {
+                let of = self.node(&subscript.value);
+                return self.on(of, |of| Node::Index(of, position(&subscript.slice)));
+            }
+            Expr::List(ruff_python_ast::ExprList { elts, .. })
+            | Expr::Set(ruff_python_ast::ExprSet { elts, .. }) => {
+                let nodes = elts.iter().map(|one| self.node(one)).collect();
+                return self.list(nodes);
+            }
+            Expr::Dict(dict) => {
+                let nodes = dict.iter_values().map(|one| self.node(one)).collect();
+                return self.dict(nodes);
+            }
             _ => return UNKNOWN,
         };
         self.push(node)
+    }
+
+    /// A node made of another, if that one is known.
+    fn on(&mut self, of: u32, make: impl FnOnce(u32) -> Node) -> u32 {
+        if of == UNKNOWN { UNKNOWN } else { self.push(make(of)) }
+    }
+
+    fn list(&mut self, nodes: Vec<u32>) -> u32 {
+        let one = self.any(nodes);
+        self.on(one, Node::List)
+    }
+
+    fn dict(&mut self, nodes: Vec<u32>) -> u32 {
+        let one = self.any(nodes);
+        self.on(one, Node::Dict)
+    }
+
+    fn tuple(&mut self, nodes: &[u32]) -> u32 {
+        if nodes.iter().all(|node| *node == UNKNOWN) {
+            return UNKNOWN;
+        }
+        let start = self.facts.items.len() as u32;
+        self.facts.items.extend(nodes);
+        self.push(Node::Tuple(start, self.facts.items.len() as u32))
+    }
+
+    /// Any of the nodes that are known.
+    fn any(&mut self, mut nodes: Vec<u32>) -> u32 {
+        nodes.retain(|node| *node != UNKNOWN);
+        if nodes.is_empty() { UNKNOWN } else { self.either(nodes) }
+    }
+
+    fn variable(&mut self, path: Sym, bound: Option<&Expr>) {
+        let types = self.type_names(bound);
+        self.facts.stands.push(Stand { path, types, is_variable: true });
+    }
+
+    /// Notes the type variables that a class or a function lists, until `variables` is cut again.
+    fn listed(&mut self, params: Option<&TypeParams>, at: Sym) -> Vec<Sym> {
+        let named: Vec<_> = params
+            .into_iter()
+            .flat_map(|params| params.iter())
+            .map(|param| (sym(param.name().as_str()), join(at, sym(param.name().as_str())), param))
+            .collect();
+        self.variables.extend(named.iter().map(|(name, path, _)| (*name, *path)));
+        for (_, path, param) in &named {
+            let bound = param.as_type_var().and_then(|variable| variable.bound.as_deref());
+            self.variable(*path, bound);
+        }
+        named.into_iter().map(|(_, path, _)| path).collect()
     }
 
     fn class(&mut self, class: &StmtClassDef, prefix: &str) -> Sym {
@@ -723,16 +875,41 @@ impl Extractor<'_> {
         let parent = parents.fold(self.facts.module, |at, part| join(at, sym(part)));
         let class_path = join(parent, sym(name));
         self.class_path(class_path, parent, name, true, true);
-        let start = self.facts.types.len() as u32;
+        let outer_variables = self.variables.len();
+        let mut params = self.listed(class.type_params.as_deref(), class_path);
+        let mut written = Vec::new();
         for base in class.arguments.iter().flat_map(|arguments| &arguments.args) {
-            // `Box` alone is a base in `class Parcel(Box[Mailer])`.
-            let base = base.as_subscript_expr().map_or(base, |generic| &generic.value);
-            if let Some(base) = self.class_of(base, true) {
-                self.facts.types.push(base);
+            let generic = base.as_subscript_expr();
+            let known = generic.map_or(base, |generic| &generic.value);
+            if let Some(class) = self.class_of(known, true) {
+                let args = generic.map_or((0, 0), |generic| self.args(&generic.slice));
+                if matches!(last_name(known), Some("Generic" | "Protocol")) && args.0 < args.1 {
+                    params = self.named_in(args);
+                }
+                written.push(Written { args, ..Written::of(class) });
             }
         }
+        if params.is_empty() {
+            // In the order its bases first name them. The linker drops what is not a variable.
+            for args in written.iter().map(|base| base.args).collect::<Vec<_>>() {
+                for name in self.named_in(args) {
+                    if !params.contains(&name) {
+                        params.push(name);
+                    }
+                }
+            }
+        }
+        let start = self.facts.types.len() as u32;
+        self.facts.types.extend(written);
         let bases = Types { start, end: self.facts.types.len() as u32 };
-        self.facts.classes.push(ClassDef { path: class_path, name: sym(name), bases });
+        let fields = fields(&class.body);
+        self.facts.classes.push(ClassDef {
+            path: class_path,
+            name: sym(name),
+            bases,
+            params,
+            fields,
+        });
         if self.inside_function {
             let current = self.current.take();
             for decorator in &class.decorator_list {
@@ -744,7 +921,23 @@ impl Extractor<'_> {
             self.current = current;
         }
         self.body(&class.body, Some(class_path), &format!("{prefix}{name}."));
+        self.variables.truncate(outer_variables);
         class_path
+    }
+
+    /// The names an annotation is given alone, which may be type variables.
+    fn named_in(&self, (start, end): (u32, u32)) -> Vec<Sym> {
+        let mut found = Vec::new();
+        for types in &self.facts.args[start as usize..end as usize] {
+            for one in self.facts.types(*types) {
+                if one.args.0 == one.args.1 {
+                    found.push(one.class);
+                } else {
+                    found.extend(self.named_in(one.args));
+                }
+            }
+        }
+        found
     }
 
     fn function(
@@ -767,6 +960,11 @@ impl Extractor<'_> {
         }
         let name = function.name.as_str();
         let name_sym = sym(name);
+        let outer_variables = self.variables.len();
+        if function.type_params.is_some() {
+            let around = join(cls.unwrap_or(self.facts.module), sym(prefix));
+            self.listed(function.type_params.as_deref(), join(around, name_sym));
+        }
         let is_method = in_body && cls.is_some();
         let decorated = Decorated::new(&function.decorator_list);
         if let (true, true, Some(cls), Some(returns)) =
@@ -785,7 +983,7 @@ impl Extractor<'_> {
                 && own.id == returned.id
             {
                 let start = self.facts.types.len() as u32;
-                self.facts.types.push(join(sym("typing"), sym("Self")));
+                self.facts.types.push(Written::of(join(sym("typing"), sym("Self"))));
                 return Types { start, end: start + 1 };
             }
             let mut given = returns;
@@ -875,6 +1073,7 @@ impl Extractor<'_> {
         }
         self.yields = yields;
         self.current = current;
+        self.variables.truncate(outer_variables);
     }
 
     /// Reads a function's body.
@@ -1049,6 +1248,7 @@ impl Extractor<'_> {
                     }
                     Some(annotation) if !config.held_types.is_empty() => {
                         each_type(annotation, &mut |named| {
+                            let named = named.as_subscript_expr().map_or(named, |one| &one.value);
                             self.find(&config.held_types, named, &mut found);
                         });
                         add(&mut self.facts.held_types, &found);
@@ -1107,17 +1307,59 @@ impl Extractor<'_> {
     }
 
     fn type_names(&mut self, annotation: Option<&Expr>) -> Types {
-        let start = self.facts.types.len() as u32;
+        let mut written = SmallVec::<[Written; 4]>::new();
         if let Some(annotation) = annotation {
-            each_type(annotation, &mut |named| {
-                if !is_bare(named)
-                    && let Some(class) = self.class_of(named, true)
-                {
-                    self.facts.types.push(class);
-                }
-            });
+            each_type(annotation, &mut |named| self.written(named, &mut written));
         }
+        let start = self.facts.types.len() as u32;
+        self.facts.types.extend(written);
         Types { start, end: self.facts.types.len() as u32 }
+    }
+
+    /// Reads one type of an annotation, with what it is given.
+    fn written(&mut self, named: &Expr, found: &mut SmallVec<[Written; 4]>) {
+        let Some(generic) = named.as_subscript_expr() else {
+            if !is_bare(named)
+                && let Some(class) = self.class_of(named, true)
+            {
+                found.push(Written::of(class));
+            }
+            return;
+        };
+        let name = last_name(&generic.value);
+        if let Some("type" | "Type") = name {
+            let types = self.type_names(Some(&generic.slice));
+            let types = self.facts.types(types).iter();
+            found.extend(types.map(|one| Written { is_class: true, ..*one }));
+        } else if let (Some("tuple" | "Tuple"), Expr::Tuple(tuple)) = (name, &*generic.slice)
+            && let [one, Expr::EllipsisLiteral(_)] = tuple.elts.as_slice()
+        {
+            let args = self.args(one);
+            found.push(Written { args, ..Written::of(join(sym("typing"), sym("Sequence"))) });
+        } else if !is_bare(&generic.value)
+            && let Some(class) = self.class_of(&generic.value, true)
+        {
+            // The strings of `Literal` are not types.
+            let args = if name == Some("Literal") { (0, 0) } else { self.args(&generic.slice) };
+            found.push(Written { args, ..Written::of(class) });
+        }
+    }
+
+    /// Reads what a generic is given.
+    fn args(&mut self, slice: &Expr) -> (u32, u32) {
+        // Deeper than any type, and written in a string perhaps too deep to read.
+        if self.nesting >= 8 {
+            return (0, 0);
+        }
+        self.nesting += 1;
+        let args: SmallVec<[Types; 4]> = match slice {
+            Expr::Tuple(tuple) => tuple.elts.iter().map(|one| self.type_names(Some(one))).collect(),
+            one => SmallVec::from_slice(&[self.type_names(Some(one))]),
+        };
+        self.nesting -= 1;
+        let start = self.facts.args.len() as u32;
+        self.facts.args.extend(args);
+        (start, self.facts.args.len() as u32)
     }
 
     /// Records what an expression reads, and what is known of its own type.
@@ -1145,7 +1387,7 @@ impl Extractor<'_> {
                 self.wait_for(&awaited.value);
                 let mut node = UNKNOWN;
                 self.with_fate(Fate::Waited, |this| node = this.expr(&awaited.value));
-                return node;
+                return self.on(node, Node::Await);
             }
             Expr::UnaryOp(unary) => {
                 self.value(&unary.operand);
@@ -1188,32 +1430,68 @@ impl Extractor<'_> {
                 };
                 let comprehending = std::mem::replace(&mut self.comprehending, true);
                 // Only what it goes through first is read outside of it.
+                let mut through = UNKNOWN;
                 if let Some(first) = generators.first() {
                     self.wait_for(&first.iter);
-                    self.expr(&first.iter);
+                    through = self.expr(&first.iter);
                 }
                 let renamed = self.renamed.len();
+                let here = join(sym("<comprehension>"), Sym::from(expr.start().to_u32()) + 1);
                 for generator in generators {
                     each_name(&generator.target, &mut |name| {
-                        self.renamed.push((name, join(name, sym("<comprehension>"))));
+                        self.renamed.push((name, join(name, here)));
                     });
                 }
                 for (index, generator) in generators.iter().enumerate() {
                     if index > 0 {
                         self.wait_for(&generator.iter);
-                        self.expr(&generator.iter);
+                        through = self.expr(&generator.iter);
                     }
                     self.expr(&generator.target);
+                    let item = self.on(through, Node::Item);
+                    self.gives(&generator.target, item);
                     for test in &generator.ifs {
                         self.expr(test);
                     }
                 }
                 self.comprehending = comprehending;
+                let mut last = UNKNOWN;
                 for element in elements.into_iter().flatten() {
-                    self.expr(element);
+                    last = self.expr(element);
                 }
                 self.renamed.truncate(renamed);
-                return UNKNOWN;
+                let made = if expr.is_dict_comp_expr() { Node::Dict } else { Node::List };
+                return self.on(last, made);
+            }
+            Expr::Subscript(subscript) => {
+                let of = self.expr(&subscript.value);
+                self.visit_expr(&subscript.slice);
+                return match &*subscript.slice {
+                    _ if subscript.ctx != ExprContext::Load => UNKNOWN,
+                    Expr::Slice(_) => of,
+                    key => self.on(of, |of| Node::Index(of, position(key))),
+                };
+            }
+            Expr::List(ruff_python_ast::ExprList { elts, .. })
+            | Expr::Set(ruff_python_ast::ExprSet { elts, .. }) => {
+                let nodes = elts.iter().map(|one| self.element(one)).collect();
+                return self.list(nodes);
+            }
+            Expr::Tuple(tuple) => {
+                let nodes: Vec<u32> = tuple.elts.iter().map(|one| self.element(one)).collect();
+                let is_plain = !tuple.elts.iter().any(Expr::is_starred_expr);
+                return if is_plain { self.tuple(&nodes) } else { self.list(nodes) };
+            }
+            Expr::Dict(dict) => {
+                let mut nodes = Vec::with_capacity(dict.len());
+                for item in &dict.items {
+                    if let Some(key) = &item.key {
+                        self.visit_expr(key);
+                    }
+                    let node = self.expr(&item.value);
+                    nodes.push(if item.key.is_some() { node } else { UNKNOWN });
+                }
+                return self.dict(nodes);
             }
             Expr::Yield(yielded) if let (true, Some(value)) = (self.yields, &yielded.value) => {
                 let node = self.expr(value);
@@ -1258,6 +1536,94 @@ impl Extractor<'_> {
         });
     }
 
+    /// Reads what a list or a tuple is made of, which may be all of another.
+    fn element(&mut self, expr: &Expr) -> u32 {
+        match expr {
+            Expr::Starred(starred) => {
+                let of = self.expr(&starred.value);
+                self.on(of, Node::Item)
+            }
+            _ => self.expr(expr),
+        }
+    }
+
+    /// Notes that the names of a target are given a node.
+    fn gives(&mut self, target: &Expr, node: u32) {
+        match target {
+            _ if node == UNKNOWN => {}
+            Expr::Name(name) if !self.declared.contains(&sym(name.id.as_str())) => {
+                self.local(Local::Given(self.name(name.id.as_str()), node));
+            }
+            Expr::Tuple(ruff_python_ast::ExprTuple { elts, .. })
+            | Expr::List(ruff_python_ast::ExprList { elts, .. }) => {
+                for (position, one) in elts.iter().enumerate() {
+                    if one.is_starred_expr() {
+                        break;
+                    }
+                    let part = self.push(Node::Part(node, position as u32));
+                    self.gives(one, part);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Notes what the names of a pattern are given if a node matches it, and gives that node as the
+    /// pattern tells it.
+    fn matched(&mut self, pattern: &Pattern, node: u32) -> u32 {
+        match pattern {
+            Pattern::MatchAs(known) => {
+                let node = known.pattern.as_ref().map_or(node, |inner| self.matched(inner, node));
+                if let (Some(name), true) = (&known.name, node != UNKNOWN) {
+                    self.local(Local::Given(self.name(name.as_str()), node));
+                }
+                node
+            }
+            Pattern::MatchOr(either) => {
+                let nodes: Vec<u32> =
+                    either.patterns.iter().map(|one| self.matched(one, node)).collect();
+                if nodes.contains(&UNKNOWN) { UNKNOWN } else { self.either(nodes) }
+            }
+            Pattern::MatchClass(class) => {
+                let Some(path) = self.class_of(&class.cls, true) else { return UNKNOWN };
+                let found = self.push(Node::Matched(path, node));
+                for (position, one) in class.arguments.iter_positionals().enumerate() {
+                    let field = self.push(Node::Field(found, position as u32));
+                    self.matched(one, field);
+                }
+                for keyword in class.arguments.items.iter().filter_map(|item| match item {
+                    PatternOrKeyword::Keyword(keyword) => Some(keyword),
+                    PatternOrKeyword::Pattern(_) => None,
+                }) {
+                    let field = self.push(Node::Attr(found, sym(keyword.attr.as_str())));
+                    self.matched(&keyword.pattern, field);
+                }
+                found
+            }
+            Pattern::MatchSequence(sequence) => {
+                let mut has_star = false;
+                for (position, one) in sequence.patterns.iter().enumerate() {
+                    has_star |= one.is_match_star();
+                    let part = if has_star {
+                        self.on(node, Node::Item)
+                    } else {
+                        self.on(node, |node| Node::Part(node, position as u32))
+                    };
+                    self.matched(one, part);
+                }
+                node
+            }
+            Pattern::MatchMapping(mapping) => {
+                for (_, one) in mapping.key_pattern_pairs() {
+                    let value = self.on(node, |node| Node::Index(node, UNKNOWN));
+                    self.matched(one, value);
+                }
+                node
+            }
+            Pattern::MatchValue(_) | Pattern::MatchSingleton(_) | Pattern::MatchStar(_) => node,
+        }
+    }
+
     fn call(&mut self, call: &ExprCall) -> u32 {
         let spawned = std::mem::take(&mut self.spawning);
         let func = self.expr(&call.func);
@@ -1284,13 +1650,14 @@ impl Extractor<'_> {
             fate => fate,
         };
         let is_task = called.is_some_and(is_task);
+        let mut given = SmallVec::<[u32; 4]>::new();
         self.with_fate(fate, |this| {
             for (position, argument) in call.arguments.args.iter().enumerate() {
                 this.spawning = is_task && argument.is_call_expr();
                 if is_task && argument.is_name_expr() {
                     this.tasks.push(this.facts.refs.len() as u32);
                 }
-                this.argument(func, Argument::Position(position), argument);
+                given.push(this.argument(func, Argument::Position(position), argument));
             }
             for keyword in &call.arguments.keywords {
                 match &keyword.arg {
@@ -1305,14 +1672,53 @@ impl Extractor<'_> {
         if matches!(&*call.func, Expr::Name(name) if name.id.as_str() == "super") {
             return self.push(Node::Super);
         }
+        if let Some(node) = self.built_in(call, &given) {
+            return node;
+        }
         let class = self.class_of(&call.func, false).unwrap_or(EMPTY);
         self.push(Node::Call(class, func))
     }
 
+    /// What a call of a function of Python gives, if it is made of what it is given.
+    fn built_in(&mut self, call: &ExprCall, given: &[u32]) -> Option<u32> {
+        let name = last_name(&call.func)?;
+        if let ("cast", [types, _]) = (name, &*call.arguments.args) {
+            let types = self.type_names(Some(types));
+            return Some(self.push(Node::Cast(types)));
+        }
+        let is_shadowed = |name: &str| {
+            let name = sym(name);
+            self.facts.bindings.contains_key(&name) || self.facts.functions.contains_key(&name)
+        };
+        if !call.func.is_name_expr() || is_shadowed(name) {
+            return None;
+        }
+        let first = *given.first()?;
+        let item = |this: &mut Self, of: u32| this.on(of, Node::Item);
+        match name {
+            "next" | "anext" => Some(item(self, first)),
+            "aiter" | "frozenset" | "iter" | "list" | "reversed" | "set" | "sorted" | "tuple" => {
+                let one = item(self, first);
+                Some(self.on(one, Node::List))
+            }
+            "enumerate" => {
+                let one = item(self, first);
+                let pair = self.tuple(&[UNKNOWN, one]);
+                Some(self.on(pair, Node::List))
+            }
+            "zip" => {
+                let items: Vec<u32> = given.iter().map(|one| item(self, *one)).collect();
+                let together = self.tuple(&items);
+                Some(self.on(together, Node::List))
+            }
+            _ => None,
+        }
+    }
+
     /// Reads an argument of a call, noting which one it is if it is itself a call.
-    fn argument(&mut self, func: u32, argument: Argument, value: &Expr) {
+    fn argument(&mut self, func: u32, argument: Argument, value: &Expr) -> u32 {
         let start = self.facts.refs.len();
-        self.expr(value);
+        let node = self.element(value);
         if let (Expr::Call(call), true) = (value, func != UNKNOWN) {
             let range = call.func.range();
             let at = (range.start().to_u32(), range.end().to_u32());
@@ -1323,6 +1729,7 @@ impl Extractor<'_> {
                 self.facts.handed.push(Handed { func, argument });
             }
         }
+        node
     }
 
     fn is_async(&self) -> bool {
@@ -1464,7 +1871,7 @@ impl Extractor<'_> {
             Expr::Call(call) if called_name(value).is_some_and(is_class_name) => {
                 self.class_of(&call.func, true).map(|built| {
                     let start = self.facts.types.len() as u32;
-                    self.facts.types.push(built);
+                    self.facts.types.push(Written::of(built));
                     Types { start, end: start + 1 }
                 })
             }
@@ -1485,11 +1892,12 @@ impl Extractor<'_> {
         for target in targets {
             self.assigned(target, value, node);
         }
+        for target in targets {
+            self.gives(target, node);
+        }
         for target in targets.iter().filter_map(Expr::as_name_expr).filter(|_| node != UNKNOWN) {
             let name = sym(target.id.as_str());
-            if !self.declared.contains(&name) {
-                self.local(Local::Given(self.name(target.id.as_str()), node));
-            } else if let Some(scope) = self.current {
+            if let (true, Some(scope)) = (self.declared.contains(&name), self.current) {
                 let from = From { scope, node };
                 self.facts.globals.push(Global { name, types: None, from });
             }
@@ -1500,10 +1908,13 @@ impl Extractor<'_> {
     fn returned_value(&mut self, value: &Expr, is_all: bool) -> u32 {
         match value {
             Expr::Tuple(tuple) => {
-                for item in &tuple.elts {
-                    self.returned_value(item, false);
+                let nodes: Vec<u32> =
+                    tuple.elts.iter().map(|item| self.returned_value(item, false)).collect();
+                if tuple.elts.iter().any(Expr::is_starred_expr) {
+                    UNKNOWN
+                } else {
+                    self.tuple(&nodes)
                 }
-                UNKNOWN
             }
             Expr::Name(_) | Expr::Attribute(_) if Place::of(value).is_some() => {
                 let waited = self.waits.on.len();
@@ -1555,6 +1966,86 @@ impl Extractor<'_> {
             self.facts.scopes[current as usize].locals.push(local);
         }
     }
+}
+
+/// The number a value is read at, or `UNKNOWN`.
+fn position(key: &Expr) -> u32 {
+    let number = key.as_number_literal_expr().and_then(|literal| literal.value.as_int());
+    number.and_then(ruff_python_ast::Int::as_u8).map_or(UNKNOWN, u32::from)
+}
+
+/// What a name of a module stands for in annotations.
+enum StandsFor<'s> {
+    /// A type variable, and what it is bound to.
+    Bound(Option<&'s Expr>),
+    /// An alias.
+    Type(&'s Expr),
+}
+
+/// The type variable or alias a statement defines: `T = TypeVar("T", bound=Model)`,
+/// `Found = Room | None` or `type Found = Room | None`.
+fn stands(statement: &Stmt) -> Option<(&str, StandsFor<'_>)> {
+    let (target, value) = match statement {
+        Stmt::TypeAlias(alias) => {
+            return Some((alias.name.as_name_expr()?.id.as_str(), StandsFor::Type(&alias.value)));
+        }
+        Stmt::Assign(assign) => match assign.targets.as_slice() {
+            [target] => (target, &*assign.value),
+            _ => return None,
+        },
+        Stmt::AnnAssign(assign) if last_name(&assign.annotation) == Some("TypeAlias") => {
+            let name = assign.target.as_name_expr()?.id.as_str();
+            return Some((name, StandsFor::Type(assign.value.as_deref()?)));
+        }
+        _ => return None,
+    };
+    let name = target.as_name_expr()?.id.as_str();
+    match value {
+        Expr::Call(call) if matches!(last_name(&call.func), Some("TypeVar" | "ParamSpec")) => {
+            let bound = call.arguments.find_keyword("bound").map(|bound| &bound.value);
+            Some((name, StandsFor::Bound(bound)))
+        }
+        Expr::Subscript(generic) if is_class_name(name) => {
+            let is_type = last_name(&generic.value).is_some_and(|of| {
+                is_class_name(of)
+                    || matches!(of, "dict" | "frozenset" | "list" | "set" | "tuple" | "type")
+            });
+            is_type.then_some((name, StandsFor::Type(value)))
+        }
+        Expr::BinOp(either) if either.op == Operator::BitOr && is_class_name(name) => {
+            Some((name, StandsFor::Type(value)))
+        }
+        _ => None,
+    }
+}
+
+/// What a class pattern finds by position: what `__match_args__` says, or the fields in order.
+fn fields(body: &[Stmt]) -> Vec<Sym> {
+    let mut found = Vec::new();
+    for statement in body {
+        match statement {
+            Stmt::Assign(assign) => {
+                if let ([Expr::Name(name)], Expr::Tuple(tuple)) =
+                    (assign.targets.as_slice(), &*assign.value)
+                    && name.id.as_str() == "__match_args__"
+                {
+                    let names = tuple.elts.iter().filter_map(Expr::as_string_literal_expr);
+                    return names.map(|name| sym(name.value.to_str())).collect();
+                }
+            }
+            Stmt::AnnAssign(assign) => {
+                let of = assign.annotation.as_subscript_expr();
+                let of = of.map_or(&*assign.annotation, |generic| &generic.value);
+                if let (Expr::Name(name), false) =
+                    (&*assign.target, last_name(of) == Some("ClassVar"))
+                {
+                    found.push(sym(name.id.as_str()));
+                }
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 /// Whether an annotation leaves the type to the value.
@@ -1718,9 +2209,7 @@ fn written(expr: &Expr) -> Option<String> {
     parts_of(expr, &mut parts).then(|| parts.join("."))
 }
 
-/// Calls `found` with each class a value of an annotation may be of.
-///
-/// A generic is only the class it is of: `dict[str, Client]` is a `dict`.
+/// Calls `found` with each class a value of an annotation may be of, with what it is given.
 fn each_type(annotation: &Expr, found: &mut dyn FnMut(&Expr)) {
     let is_wrapper = |expr: &Expr| {
         matches!(
@@ -1744,9 +2233,7 @@ fn each_type(annotation: &Expr, found: &mut dyn FnMut(&Expr)) {
             each_type(&either.left, found);
             each_type(&either.right, found);
         }
-        Expr::Subscript(generic) if !is_wrapper(&generic.value) => {
-            each_type(&generic.value, found);
-        }
+        Expr::Subscript(generic) if !is_wrapper(&generic.value) => found(annotation),
         Expr::Subscript(wrapper) => match &*wrapper.slice {
             Expr::Tuple(tuple) if last_name(&wrapper.value) == Some("Union") => {
                 tuple.elts.iter().for_each(|one| each_type(one, found));
@@ -1882,10 +2369,24 @@ impl<'a> Visitor<'a> for Extractor<'_> {
             }
             Stmt::For(each) => {
                 self.wait_for(&each.iter);
-                self.with_fate(Fate::Waited, |this| this.visit_expr(&each.iter));
+                let mut through = UNKNOWN;
+                self.with_fate(Fate::Waited, |this| through = this.expr(&each.iter));
                 self.visit_expr(&each.target);
+                let item = self.on(through, Node::Item);
+                self.gives(&each.target, item);
                 self.visit_body(&each.body);
                 self.visit_body(&each.orelse);
+            }
+            Stmt::Match(matched) => {
+                let subject = self.expr(&matched.subject);
+                for case in &matched.cases {
+                    self.visit_pattern(&case.pattern);
+                    self.matched(&case.pattern, subject);
+                    if let Some(guard) = &case.guard {
+                        self.visit_expr(guard);
+                    }
+                    self.visit_body(&case.body);
+                }
             }
             Stmt::If(branch) => {
                 self.value(&branch.test);

@@ -636,7 +636,7 @@ async def f(session, client: httpx.AsyncClient):
 
 @pytest.mark.parametrize(
     "annotation",
-    ["dict[str, Mailer]", "list[Mailer]", "Callable[[Mailer], None]", "type[Mailer]"],
+    ["dict[str, Mailer]", "list[Mailer]", "Callable[[Mailer], None]"],
 )
 def test_a_container_is_not_what_it_contains(report, annotation: str):
     assert report(f"async def f(session, x: {annotation}): x.send(1)").ok
@@ -1887,3 +1887,189 @@ def g(session): Slow()
 def h(session): Base()
 """
     assert [one.function for one in report(app).violations] == ["g"]
+
+
+TYPED = """
+import asyncio
+import requests
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+from typing import Any, Generic, Self, TypeAlias, TypeVar, cast
+
+T = TypeVar("T")
+T_co = TypeVar("T_co", covariant=True)
+
+class Slow:
+    def go(self): requests.get("u")
+class Fast:
+    def go(self): ...
+
+class Result(Generic[T_co]):
+    def unwrap(self) -> T_co: ...
+@dataclass
+class Ok(Result[T_co]):
+    value: T_co
+class Err(Result[Any]): ...
+
+class Repo(Generic[T]):
+    model: type[T]
+    one: T
+    def get(self) -> T: ...
+    def every(self) -> list[T]: ...
+    def me(self) -> Self: ...
+    def __iter__(self) -> Iterator[T]: ...
+    def __getitem__(self, key) -> T: ...
+class SlowRepo(Repo[Slow]): ...
+class FastRepo(Repo[Fast]): ...
+class New[V]:
+    def get(self) -> V: ...
+class Bound[V: Slow]:
+    def get(self) -> V: ...
+class Later[V]:
+    def __await__(self) -> Generator[Any, Any, V]: ...
+class Registry(dict[str, Slow]): ...
+
+Found = Ok[Slow] | Err
+type Either = Ok[Slow] | Err
+Alias: TypeAlias = "list[Slow]"
+
+"""
+
+
+@pytest.mark.parametrize(
+    ("params", "body"),
+    [
+        ("xs: list[Slow]", "for x in xs: x.go()"),
+        ("xs: list[Slow]", "xs[0].go()"),
+        ("xs: list[Slow]", "xs[1:][0].go()"),
+        ("xs: list[Slow]", "xs.pop().go()"),
+        ("xs: list[Slow]", "next(iter(xs)).go()"),
+        ("xs: list[Slow]", "[x.go() for x in xs]"),
+        ("xs: list[Slow]", "ys = [x for x in xs if x]; ys[0].go()"),
+        ("xs: list[Slow]", "[y.go() for y in sorted(xs, key=str)]"),
+        ("xs: list[Slow]", "for i, x in enumerate(xs): x.go()"),
+        ("xs: list[Slow], ys: list[Fast]", "for x, y in zip(xs, ys): x.go()"),
+        ("xs: list[list[Slow]]", "for ys in xs:\n        for y in ys: y.go()"),
+        ("xs: 'list[Slow] | None'", "for x in xs: x.go()"),
+        ("xs: tuple[Slow, ...]", "xs[3].go()"),
+        ("xs: tuple[Fast, Slow]", "xs[1].go()"),
+        ("xs: tuple[Fast, Slow]", "a, b = xs; b.go()"),
+        ("xs: dict[str, Slow]", "xs['a'].go()"),
+        ("xs: dict[str, Slow]", "xs.get('a').go()"),
+        ("xs: Mapping[str, Slow]", "for x in xs.values(): x.go()"),
+        ("xs: dict[str, Slow]", "for k, x in xs.items(): x.go()"),
+        ("xs: dict[Slow, str]", "for x in xs: x.go()"),
+        ("xs: Registry", "xs['a'].go()"),
+        ("xs: Alias", "xs[0].go()"),
+        ("x: type[Slow]", "x().go()"),
+        ("x: Callable[[], Slow]", "x().go()"),
+        ("x: AbstractContextManager[Slow]", "with x as y: y.go()"),
+        ("x", "cast(Slow, x).go()"),
+        ("x", "cast('list[Slow]', x)[0].go()"),
+        ("x", "xs = [Slow()]; xs[0].go()"),
+        ("x", "xs = {'a': Slow()}; xs['a'].go()"),
+        ("x", "a, b = Fast(), Slow(); b.go()"),
+        ("x: Repo[Slow]", "x.get().go()"),
+        ("x: Repo[Slow]", "x.one.go()"),
+        ("x: Repo[Slow]", "x.model().go()"),
+        ("x: Repo[Slow]", "x.every()[0].go()"),
+        ("x: Repo[Slow]", "x.me().get().go()"),
+        ("x: Repo[Slow]", "x[0].go()"),
+        ("x: Repo[Slow]", "for y in x: y.go()"),
+        ("x: SlowRepo", "x.get().go()"),
+        ("x: New[Slow]", "x.get().go()"),
+        ("x: Bound", "x.get().go()"),
+        ("x: Ok[Slow] | Err", "x.unwrap().go()"),
+        ("x: Found", "x.unwrap().go()"),
+        ("x: Either", "x.unwrap().go()"),
+        ("x: Found", "match x:\n        case Ok(y): y.go()"),
+        ("x: Found", "match x:\n        case Ok(value=y): y.go()"),
+        ("x: Result[Slow]", "match x:\n        case Ok(y): y.go()"),
+        ("x: Found", "match x:\n        case Ok(Slow() as y): y.go()"),
+        ("x: Ok[tuple[Fast, Slow]]", "match x:\n        case Ok((_, y)): y.go()"),
+        ("x", "match x:\n        case Slow() as y: y.go()"),
+        ("x: dict[str, Slow]", "match x:\n        case {'a': y}: y.go()"),
+    ],
+)
+def test_what_a_generic_is_given_is_followed(report, params, body):
+    app = f"{TYPED}\ndef f(session, {params}):\n    {body}\n"
+    assert [one.function for one in report(app).violations] == ["f"]
+    fast = app.replace("requests.get", "print")
+    assert report(fast).ok
+
+
+@pytest.mark.parametrize(
+    ("params", "body"),
+    [
+        ("xs: list[Slow], ys: list[Fast]", "for y in ys: y.go()"),
+        ("xs: list[Slow]", "xs.go()"),
+        ("xs: tuple[Fast, Slow]", "xs[0].go()"),
+        ("xs: tuple[Fast, Slow]", "a, b = xs; a.go()"),
+        ("xs: dict[Slow, Fast]", "xs['a'].go()"),
+        ("xs: dict[str, Slow]", "for x in xs: x.go()"),
+        ("x: Repo[Fast]", "x.get().go()"),
+        ("x: FastRepo", "x.get().go()"),
+        ("x: FastRepo", "x.one.go()"),
+        ("x: Ok[Fast] | Err", "match x:\n        case Ok(y): y.go()"),
+        ("x: Found", "match x:\n        case Err() as y: y.go()"),
+        ("x: 'Literal[\"Slow\"]'", "x.go()"),
+        ("xs: list[Slow]", "[x for x in xs]; [x.go() for x in [Fast()]]"),
+    ],
+)
+def test_a_generic_gives_only_what_it_is_given(report, params, body):
+    app = f"{TYPED}\ndef f(session, {params}):\n    {body}\n"
+    assert report(app).ok
+
+
+@pytest.mark.parametrize(
+    "awaited", ["Awaitable[Slow]", "asyncio.Task[Slow]", "Later[Slow]"]
+)
+def test_waiting_for_a_value_gives_what_it_is_given(report, awaited):
+    app = f"{TYPED}\nasync def f(session, x: {awaited}): (await x).go()\n"
+    assert [one.function for one in report(app).violations] == ["f"]
+
+
+def test_a_method_reads_what_its_class_is_given(report):
+    app = f"""{TYPED}
+class Base(Generic[T]):
+    def run(self): self.make().go()
+    def make(self) -> T: ...
+class SlowOne(Base[Slow]): ...
+class FastOne(Base[Fast]): ...
+
+def f(session, x: SlowOne): x.run()
+def g(session, x: FastOne): x.run()
+"""
+    assert "g" not in [one.function for one in report(app).violations]
+
+
+def test_a_generic_out_of_the_files_gives_a_pattern_its_only_type(report):
+    app = f"""{TYPED}
+from results import Good, Two
+
+def f(session, x: Good[Slow]):
+    match x:
+        case Good(y): y.go()
+def g(session, x: Two[Slow, Fast]):
+    match x:
+        case Two(y): y.go()
+"""
+    assert [one.function for one in report(app).violations] == ["f"]
+
+
+def test_types_that_nest_without_end_are_cut(report):
+    app = """
+class Box[T]:
+    def deeper(self) -> "Box[Box[T]]": ...
+    def pair(self) -> "Box[tuple[T, T]]": ...
+
+class Holder:
+    def __init__(self):
+        self.box = Box().deeper().pair()
+        self.box = self.box.deeper().pair()
+        self.items = [self.items, self.box]
+
+def f(session, x: Box[Box[int]]): x.deeper().deeper().pair().pair().deeper()
+"""
+    assert report(app).ok

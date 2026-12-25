@@ -2,22 +2,24 @@
 
 use std::collections::VecDeque;
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::config::{Class, Config, Mask, Rule, What};
-use crate::facts::{Argument, ClassPath, FileFacts, From, Local, Node, Param, Ref, UNKNOWN};
-use crate::sym::{EMPTY, Sym, join, sym};
+use crate::facts::{
+    Argument, ClassPath, FileFacts, From, Local, Node, Param, Ref, Types, UNKNOWN, Written,
+};
+use crate::sym::{EMPTY, Sym, join, path as path_of, sym};
 
 /// A function by what calls it: a method of a class, a module function, or a nested function.
 type Key = u32;
 const NO_KEY: Key = u32::MAX;
 
 /// What a value may be.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Type {
     class: Sym,
     kind: Kind,
@@ -25,7 +27,13 @@ struct Type {
     is_exact: bool,
     /// Whether it is what the method that gives it was called on, or of its class.
     is_own: bool,
+    /// Whether it is, or is given, what stands for something else.
+    is_open: bool,
+    /// What the class is given, as `Client` in `list[Client]`, if anything says so.
+    args: Args,
 }
+
+type Args = Option<Arc<Vec<TypeSet>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -40,20 +48,144 @@ enum Kind {
 impl Type {
     /// An instance of a class, or of one below it.
     fn value(class: Sym) -> Self {
-        Type { class, kind: Kind::Value, is_exact: false, is_own: false }
+        Type {
+            class,
+            kind: Kind::Value,
+            is_exact: false,
+            is_own: false,
+            is_open: false,
+            args: None,
+        }
     }
 
     /// A class by its name.
     fn class(class: Sym) -> Self {
-        Type { class, kind: Kind::Class, is_exact: true, is_own: false }
+        Type { kind: Kind::Class, is_exact: true, ..Type::value(class) }
+    }
+
+    /// The same, given other types.
+    fn with(self, mut args: Vec<TypeSet>) -> Self {
+        for one in args.iter_mut().flatten() {
+            // `x = [x]` nests without end.
+            if one.depth() >= MAX_DEPTH {
+                one.args = None;
+            }
+        }
+        args.iter_mut().for_each(|types| types.truncate(MAX_ARG_TYPES));
+        let is_open = self.is_open || args.iter().flatten().any(|one| one.is_open || one.is_own);
+        let args = args.iter().any(|types| !types.is_empty()).then(|| Arc::new(args));
+        Type { is_open, args, ..self }
+    }
+
+    fn args(&self) -> &[TypeSet] {
+        self.args.as_ref().map_or(&[], |args| args.as_slice())
+    }
+
+    fn depth(&self) -> usize {
+        self.args().iter().flatten().map(|one| 1 + one.depth()).max().unwrap_or(0)
     }
 }
 
-type TypeSet = SmallVec<[Type; 2]>;
+type TypeSet = SmallVec<[Type; 1]>;
 /// More than a value has, unless code is generated.
 const MAX_TYPES: usize = 64;
+/// More than what a container has.
+const MAX_ARG_TYPES: usize = 16;
+/// More than any written type nests.
+const MAX_DEPTH: usize = 4;
 /// More classes than one has above it, unless code is generated.
 const MAX_ABOVE: usize = 1_000;
+
+/// What the types a class is given mean, for classes of Python.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    /// `list[Item]`.
+    Items,
+    /// `dict[Key, Value]`.
+    Mapping,
+    /// `dict[Key, Value].items()`.
+    Pairs,
+    /// `tuple[One, Other]`.
+    Tuple,
+    /// What waiting for gives the type at this position.
+    Awaited(usize),
+    /// What entering gives the type.
+    Entered,
+    /// What calling gives the second type.
+    Callable,
+}
+
+fn shapes() -> &'static FxHashMap<Sym, Shape> {
+    static SHAPES: OnceLock<FxHashMap<Sym, Shape>> = OnceLock::new();
+    SHAPES.get_or_init(|| {
+        let items = "list List set Set frozenset FrozenSet Sequence MutableSequence Iterable \
+                     Iterator Collection Container Reversible deque Deque AsyncIterable \
+                     AsyncIterator Generator AsyncGenerator AbstractSet MutableSet KeysView \
+                     ValuesView Queue LifoQueue PriorityQueue SimpleQueue WeakSet ContextVar";
+        let mappings = "dict Dict Mapping MutableMapping defaultdict DefaultDict OrderedDict \
+                        ChainMap WeakValueDictionary WeakKeyDictionary";
+        let entered = "ContextManager AsyncContextManager AbstractContextManager \
+                       AbstractAsyncContextManager";
+        let mut found = FxHashMap::default();
+        for (names, shape) in [
+            (items, Shape::Items),
+            (mappings, Shape::Mapping),
+            ("ItemsView", Shape::Pairs),
+            ("tuple Tuple", Shape::Tuple),
+            ("Awaitable Task Future", Shape::Awaited(0)),
+            ("Coroutine", Shape::Awaited(2)),
+            (entered, Shape::Entered),
+            ("Callable", Shape::Callable),
+        ] {
+            for name in names.split_whitespace().map(sym) {
+                if ["list", "set", "frozenset", "dict", "tuple"].map(sym).contains(&name) {
+                    found.insert(name, shape);
+                }
+                for module in MODULES {
+                    found.insert(join(path_of(module), name), shape);
+                }
+            }
+        }
+        found
+    })
+}
+
+/// The modules of Python that define what `shapes` knows.
+const MODULES: [&str; 9] = [
+    "typing",
+    "typing_extensions",
+    "collections",
+    "collections.abc",
+    "contextlib",
+    "asyncio",
+    "queue",
+    "weakref",
+    "contextvars",
+];
+
+/// The class of a list, whatever made it.
+fn list_of(types: TypeSet) -> Type {
+    Type::value(join(sym("typing"), sym("Iterator"))).with(vec![types])
+}
+
+fn dict_of(keys: TypeSet, types: TypeSet) -> Type {
+    Type::value(sym("dict")).with(vec![keys, types])
+}
+
+fn tuple_of(parts: Vec<TypeSet>) -> Type {
+    Type::value(sym("tuple")).with(parts)
+}
+
+/// What type variables stand for where something is read.
+#[derive(Clone, Debug, Default)]
+struct Given {
+    /// What a method is called on.
+    on: Option<Type>,
+    variables: SmallVec<[(Sym, TypeSet); 2]>,
+    /// Whether type variables are left as they are.
+    is_partial: bool,
+}
+
 type Locals = FxHashMap<Sym, TypeSet>;
 
 /// What a method is called on: a class, and whether it is not one below it.
@@ -161,6 +293,19 @@ struct Tree<'f> {
     globals: FxHashMap<(u32, Sym), TypeSet>,
     /// `typing.Self`, by the paths it has.
     own: [Sym; 2],
+    /// What `FileFacts::types` of each file are.
+    written: Vec<Vec<Type>>,
+    /// What each type variable or alias stands for, by its path, and whether it is a variable.
+    stands: FxHashMap<Sym, (u32, Types, bool)>,
+    /// The type variables of each class.
+    params: FxHashMap<Sym, Vec<Sym>>,
+    /// What each class gives those above it, by both.
+    given: FxHashMap<(Sym, Sym), Args>,
+    /// What a pattern finds by position in each class.
+    fields: FxHashMap<Sym, &'f [Sym]>,
+    shapes: &'static FxHashMap<Sym, Shape>,
+    /// The first class of `shapes` above each class that has one.
+    shaped: FxHashMap<Sym, Sym>,
 }
 
 /// What rules forbid that no function of the tree stands for.
@@ -198,6 +343,11 @@ struct Attr {
     forbidden: Option<Vec<TypeSet>>,
 }
 
+/// Whether a class is one of Python whose pattern gives the value itself.
+fn is_plain(class: Sym) -> bool {
+    ["bool", "bytearray", "bytes", "float", "int", "str"].iter().any(|name| sym(name) == class)
+}
+
 /// Classes by path, following imports.
 #[derive(Default)]
 struct ClassNames {
@@ -227,6 +377,7 @@ fn resolve_classes(files: &mut [FileFacts], config: &Config) -> ClassNames {
                 by_name.entry(class.name).or_default().push(class.path);
             }
         }
+        defined.extend(file.stands.iter().map(|stand| stand.path));
     }
     let imports = Imports { files, modules: &modules, defined: &defined };
     let mut names = ClassNames::default();
@@ -255,6 +406,10 @@ fn resolve_classes(files: &mut [FileFacts], config: &Config) -> ClassNames {
             }
         }
     }
+    // A type variable that nothing binds is of a class that is not known.
+    let stands = files.iter().flat_map(|file| &file.stands);
+    let unbound = stands.filter(|stand| stand.is_variable && stand.types.range().is_empty());
+    names.foreign.extend(unbound.map(|stand| stand.path));
     // What a rule names may be a class by a path that no file does.
     for (path, parent, name) in config.forbidden.iter().filter_map(|named| named.class) {
         let known = ClassPath { parent, name, is_bound: true, is_class: true };
@@ -265,9 +420,12 @@ fn resolve_classes(files: &mut [FileFacts], config: &Config) -> ClassNames {
         }
     }
     files.par_iter_mut().for_each(|file| {
-        file.types.iter_mut().for_each(|class| *class = names.at(*class));
+        file.types.iter_mut().for_each(|one| one.class = names.at(one.class));
+        for class in &mut file.classes {
+            class.params.iter_mut().for_each(|param| *param = names.at(*param));
+        }
         for node in &mut file.nodes {
-            if let Node::Call(class, _) = node {
+            if let Node::Call(class, _) | Node::Matched(class, _) = node {
                 *class = names.at(*class);
             }
         }
@@ -346,10 +504,6 @@ fn insert(types: &mut TypeSet, added: impl IntoIterator<Item = Type>) {
     }
 }
 
-fn values(classes: &[Sym]) -> impl Iterator<Item = Type> {
-    classes.iter().map(|class| Type::value(*class))
-}
-
 impl<'f> Tree<'f> {
     fn new(files: &'f [FileFacts], names: ClassNames) -> Self {
         let mut tree = Tree {
@@ -371,46 +525,210 @@ impl<'f> Tree<'f> {
             returns: Vec::new(),
             globals: FxHashMap::default(),
             own: ["typing", "typing_extensions"].map(|module| join(sym(module), sym("Self"))),
+            written: Vec::new(),
+            stands: FxHashMap::default(),
+            params: FxHashMap::default(),
+            given: FxHashMap::default(),
+            fields: FxHashMap::default(),
+            shapes: shapes(),
+            shaped: FxHashMap::default(),
         };
+        for (index, file) in files.iter().enumerate() {
+            for stand in &file.stands {
+                let known = (index as u32, stand.types, stand.is_variable);
+                tree.stands.entry(stand.path).or_insert(known);
+            }
+        }
+        tree.written = files.par_iter().map(|file| tree.read_types(file)).collect();
         for (index, file) in files.iter().enumerate() {
             tree.modules.insert(file.module, index as u32);
             for class in &file.classes {
                 let known = tree.bases.entry(class.path).or_default();
-                for base in file.types(class.bases) {
-                    if *base != class.path && !known.contains(base) {
-                        known.push(*base);
-                        tree.subclasses.entry(*base).or_default().push(class.path);
+                let written = &tree.written[index][class.bases.range()];
+                for base in written {
+                    if base.class != class.path && !known.contains(&base.class) {
+                        known.push(base.class);
+                        tree.subclasses.entry(base.class).or_default().push(class.path);
+                        if base.args.is_some() {
+                            tree.given.insert((class.path, base.class), base.args.clone());
+                        }
                     }
+                }
+                let is_variable = |name: &&Sym| {
+                    tree.stands.get(*name).is_some_and(|(.., is_variable)| *is_variable)
+                };
+                let params: Vec<Sym> = class.params.iter().filter(is_variable).copied().collect();
+                if !params.is_empty() {
+                    tree.params.entry(class.path).or_insert(params);
+                }
+                if !class.fields.is_empty() {
+                    tree.fields.entry(class.path).or_insert(&class.fields);
                 }
             }
             tree.define(index as u32, file);
         }
-        for file in files {
+        // Type variables stay as they are until something says what they are given.
+        let partial = Given { is_partial: true, ..Given::default() };
+        for (index, file) in files.iter().enumerate() {
             for attr in &file.attrs {
-                let types = attr.types.map_or(&[][..], |types| file.types(types));
-                insert(tree.self_attrs.entry((attr.cls, attr.attr)).or_default(), values(types));
-                insert(&mut tree.attrs.entry(attr.attr).or_default().types, values(types));
+                let types = attr.types.map(|types| &tree.written[index][types.range()]);
+                let types = tree.resolved(types.unwrap_or(&[]), &partial);
+                insert(
+                    tree.self_attrs.entry((attr.cls, attr.attr)).or_default(),
+                    types.iter().cloned(),
+                );
+                insert(&mut tree.attrs.entry(attr.attr).or_default().types, types);
             }
         }
         tree.returns = vec![TypeSet::new(); tree.defined_by.len()];
         for (index, file) in files.iter().enumerate() {
             for (scope, key) in file.scopes.iter().zip(&tree.keys[index]) {
                 if let Some(returns) = scope.returns {
-                    let is_own = |class: &Sym| tree.own.contains(class);
-                    let types = file.types(returns).iter();
-                    let types =
-                        types.map(|class| Type { is_own: is_own(class), ..Type::value(*class) });
+                    let types = tree.resolved(&tree.written[index][returns.range()], &partial);
                     insert(&mut tree.returns[*key as usize], types);
                 }
             }
             for global in &file.globals {
-                let types = global.types.map_or(&[][..], |types| file.types(types));
-                insert(tree.globals.entry((index as u32, global.name)).or_default(), values(types));
+                let types = global.types.map(|types| &tree.written[index][types.range()]);
+                let types = tree.resolved(types.unwrap_or(&[]), &Given::default());
+                insert(tree.globals.entry((index as u32, global.name)).or_default(), types);
             }
         }
         tree.lines = tree.bases.keys().map(|class| (*class, OnceLock::new())).collect();
         tree.families = tree.subclasses.keys().map(|class| (*class, OnceLock::new())).collect();
+        let below = tree.shapes.keys().filter_map(|class| tree.below(*class)).flatten();
+        let first = |class: &Sym| {
+            let above = tree.line(class).iter().find(|one| tree.shapes.contains_key(one));
+            above.map(|above| (*class, *above))
+        };
+        tree.shaped = below.filter_map(first).collect();
         tree
+    }
+
+    /// The types a file writes, with what they are given.
+    fn read_types(&self, file: &FileFacts) -> Vec<Type> {
+        let mut found: Vec<Type> = Vec::with_capacity(file.types.len());
+        for Written { class, is_class, args } in &file.types {
+            // What a type is given is written before it.
+            let args = file.args[args.0 as usize..args.1 as usize]
+                .iter()
+                .map(|types| found.get(types.range()).unwrap_or(&[]).iter().cloned().collect());
+            let is_own = self.own.contains(class);
+            let is_open = is_own || self.stands.contains_key(class);
+            let kind = if *is_class { Kind::Class } else { Kind::Value };
+            let one = Type { is_own, is_open, kind, ..Type::value(*class) };
+            found.push(if args.len() == 0 { one } else { one.with(args.collect()) });
+        }
+        found
+    }
+
+    /// Types with what is given in place of what stands for it.
+    fn resolved(&self, types: &[Type], given: &Given) -> TypeSet {
+        let mut found = TypeSet::new();
+        self.resolve(types, given, 0, &mut found);
+        found
+    }
+
+    fn resolve(&self, types: &[Type], given: &Given, depth: usize, found: &mut TypeSet) {
+        for one in types {
+            if !(one.is_open || one.is_own) || depth > 2 * MAX_DEPTH {
+                insert(found, [one.clone()]);
+                continue;
+            }
+            if one.is_own {
+                let own = given.on.clone().map(|on| Type { kind: one.kind, ..on });
+                insert(found, [own.unwrap_or_else(|| one.clone())]);
+                continue;
+            }
+            let as_is = |types: TypeSet| {
+                let is_class = one.kind == Kind::Class;
+                types.into_iter().map(move |known| match known.kind {
+                    Kind::Value if is_class => Type { kind: Kind::Class, ..known },
+                    _ => known,
+                })
+            };
+            if let Some((file, types, is_variable)) = self.stands.get(&one.class) {
+                let known = given.variables.iter().find(|(name, _)| *name == one.class);
+                if let Some((_, known)) = known {
+                    insert(found, as_is(known.clone()));
+                } else if (*is_variable && given.is_partial) || types.range().is_empty() {
+                    insert(found, [one.clone()]);
+                } else {
+                    let mut stood = TypeSet::new();
+                    let types = &self.written[*file as usize][types.range()];
+                    self.resolve(types, given, depth + 1, &mut stood);
+                    insert(found, as_is(stood));
+                }
+                continue;
+            }
+            let args = one.args().iter().map(|types| {
+                let mut arg = TypeSet::new();
+                self.resolve(types, given, depth + 1, &mut arg);
+                arg
+            });
+            let plain = Type { is_open: false, args: None, ..one.clone() };
+            insert(found, [plain.with(args.collect())]);
+        }
+    }
+
+    /// What a value gives a class above its own.
+    fn args_of(&self, class: Sym, args: &Args, above: Sym, depth: usize) -> Args {
+        if class == above {
+            return args.clone();
+        }
+        if depth > 64 {
+            return None;
+        }
+        let base = self.bases.get(&class)?.iter().find(|base| self.line(base).contains(&above))?;
+        let passed = self.given.get(&(class, *base)).cloned().flatten().map(|passed| {
+            let given = Given { variables: self.variables(class, args), ..Given::default() };
+            Arc::new(passed.iter().map(|types| self.resolved(types, &given)).collect())
+        });
+        self.args_of(*base, &passed, above, depth + 1)
+    }
+
+    /// What the type variables of a class are given.
+    fn variables(&self, class: Sym, args: &Args) -> SmallVec<[(Sym, TypeSet); 2]> {
+        let (Some(params), Some(args)) = (self.params.get(&class), args) else {
+            return SmallVec::new();
+        };
+        let given = params.iter().copied().zip(args.iter().cloned());
+        given.filter(|(_, types)| !types.is_empty()).collect()
+    }
+
+    /// What stands for something in a class, read on a value of it or of one below.
+    fn given(&self, on: &Type, class: Sym) -> Given {
+        let variables = if self.params.contains_key(&class) {
+            self.variables(class, &self.args_of(on.class, &on.args, class, 0))
+        } else {
+            SmallVec::new()
+        };
+        Given { on: Some(on.clone()), variables, is_partial: false }
+    }
+
+    /// What a value is of the classes of Python, and what it gives that one.
+    fn shape(&self, on: &Type) -> Option<(Shape, Args)> {
+        if let Some(shape) = self.shapes.get(&on.class) {
+            return Some((*shape, on.args.clone()));
+        }
+        let above = self.shaped.get(&on.class)?;
+        Some((self.shapes[above], self.args_of(on.class, &on.args, *above, 0)))
+    }
+
+    /// Those of the types that say something out of the function that reads them.
+    fn told(&self, types: TypeSet) -> TypeSet {
+        let is_known = |one: &Type| {
+            one.is_own || one.is_open || self.is_class(one.class) || self.is_named(one.class)
+        };
+        types
+            .into_iter()
+            .filter_map(|one| {
+                let Some(args) = &one.args else { return is_known(&one).then_some(one) };
+                let args = args.iter().map(|types| self.told(types.clone())).collect();
+                let told = Type { args: None, ..one }.with(args);
+                (told.args.is_some() || is_known(&told)).then_some(told)
+            })
+            .collect()
     }
 
     /// Finds the types of what is not annotated, each from others, until they tell no more.
@@ -460,11 +778,8 @@ impl<'f> Tree<'f> {
                             scope = from.scope;
                             locals = reader.locals(scope);
                         }
-                        let mut types = reader.known_types(from.node, &locals);
                         // What an unknown function gives says nothing elsewhere.
-                        types.retain(|one| {
-                            one.is_own || tree.is_class(one.class) || tree.is_named(one.class)
-                        });
+                        let types = tree.told(reader.known_types(from.node, &locals));
                         if !types.is_empty() {
                             found.push((*index, *slot, types));
                         }
@@ -480,6 +795,17 @@ impl<'f> Tree<'f> {
                     Slot::Returned(key) => &mut self.returns[key as usize],
                 };
                 let before = known.len();
+                // `self.items = [self.items]` would nest it once more each time.
+                let nests = |one: &Type| {
+                    let mut same = known
+                        .iter()
+                        .filter(|known| known.class == one.class && known.args.is_some())
+                        .peekable();
+                    one.args.is_some()
+                        && same.peek().is_some()
+                        && same.all(|known| known.depth() < one.depth())
+                };
+                let types: TypeSet = types.into_iter().filter(|one| !nests(one)).collect();
                 insert(
                     known,
                     types.into_iter().map(|one| match slot {
@@ -623,17 +949,21 @@ impl<'f> Tree<'f> {
     }
 
     /// What calling a function gives, on a value or a class if it is a method.
-    fn returned(&self, key: Key, on: Option<Type>, found: &mut TypeSet) {
-        let is_context = self.scope(self.defined_by[key as usize][0]).is_context;
+    fn returned(&self, key: Key, on: Option<&Type>, found: &mut TypeSet) {
+        let scope = self.scope(self.defined_by[key as usize][0]);
+        let returns = &self.returns[key as usize];
+        if returns.is_empty() {
+            return;
+        }
+        let given = match (on, scope.cls) {
+            (Some(on), Some(cls)) => self.given(on, cls),
+            _ => Given::default(),
+        };
+        let types = self.resolved(returns, &given).into_iter();
+        let is_context = scope.is_context;
         insert(
             found,
-            self.returns[key as usize].iter().map(|returned| {
-                let kind = if is_context { Kind::Context } else { returned.kind };
-                match on {
-                    Some(on) if returned.is_own => Type { kind, ..on },
-                    _ => Type { kind, ..*returned },
-                }
-            }),
+            types.map(|one| if is_context { Type { kind: Kind::Context, ..one } } else { one }),
         );
     }
 
@@ -699,7 +1029,7 @@ impl<'f> Tree<'f> {
             });
             let is_known = self.bases.contains_key(&class)
                 || is_outside && self.names.foreign.contains(&class);
-            is_known.then(|| SmallVec::from_slice(&[Type::class(class)]))
+            is_known.then(|| SmallVec::from_iter([Type::class(class)]))
         });
         found.unwrap_or_default()
     }
@@ -916,22 +1246,24 @@ impl<'t, 'f> Reader<'t, 'f> {
                 locals.remove(name);
             }
         }
+        let given =
+            scope.cls.map_or_else(Given::default, |cls| self.tree.given(&self.own(cls), cls));
         for param in &scope.params {
-            locals.insert(param.name, values(file.types(param.types)).collect());
+            locals.insert(param.name, self.tree.resolved(self.written(param.types), &given));
         }
         if let Some(cls) = scope.cls {
             let own = self.own(cls);
-            locals.insert(sym("self"), SmallVec::from_slice(&[own]));
+            locals.insert(sym("self"), SmallVec::from_iter([own.clone()]));
             if scope.is_method && scope.params.first().is_some_and(|first| first.name == sym("cls"))
             {
                 let own = Type { kind: Kind::Class, ..own };
-                locals.insert(sym("cls"), SmallVec::from_slice(&[own]));
+                locals.insert(sym("cls"), SmallVec::from_iter([own]));
             }
         }
         // Backwards, so that a name annotated twice has the type it was first given.
         for local in scope.locals.iter().rev() {
             if let Local::Annotated(name, types) = local {
-                locals.insert(*name, values(file.types(*types)).collect());
+                locals.insert(*name, self.tree.resolved(self.written(*types), &given));
             }
         }
         for local in &scope.locals {
@@ -939,7 +1271,7 @@ impl<'t, 'f> Reader<'t, 'f> {
             let (name, types) = match *local {
                 Local::Annotated(..) => continue,
                 Local::Set(name) => (name, TypeSet::new()),
-                Local::Class(name, class) => (name, SmallVec::from_slice(&[Type::class(class)])),
+                Local::Class(name, class) => (name, SmallVec::from_iter([Type::class(class)])),
                 Local::Given(name, node) => (name, self.known_types(node, &locals)),
                 Local::Entered(name, node) => (name, self.entered_types(node, &locals)),
             };
@@ -957,6 +1289,10 @@ impl<'t, 'f> Reader<'t, 'f> {
         locals
     }
 
+    fn written(&self, types: Types) -> &'t [Type] {
+        &self.tree.written[self.index as usize][types.range()]
+    }
+
     /// What `self` is in a method of a class.
     fn own(&self, cls: Sym) -> Type {
         let (class, is_exact) = self.on.unwrap_or((cls, false));
@@ -971,11 +1307,15 @@ impl<'t, 'f> Reader<'t, 'f> {
                 insert(&mut found, [Type { kind: Kind::Value, ..one }]);
                 continue;
             }
+            if let Some((Shape::Entered, args)) = self.tree.shape(&one) {
+                insert(&mut found, args.iter().filter_map(|args| args.first()).flatten().cloned());
+                continue;
+            }
             let mut is_defined = false;
             for name in ["__enter__", "__aenter__"] {
                 if let Some(key) = self.tree.nearest(one.class, sym(name)) {
                     is_defined = true;
-                    self.tree.returned(key, Some(one), &mut found);
+                    self.tree.returned(key, Some(&one), &mut found);
                 }
             }
             if !is_defined {
@@ -985,10 +1325,14 @@ impl<'t, 'f> Reader<'t, 'f> {
         found
     }
 
-    fn own_attr(&self, cls: Sym, attr: Sym, found: &mut TypeSet) {
-        for above in self.tree.line(&cls) {
+    fn own_attr(&self, on: &Type, attr: Sym, found: &mut TypeSet) {
+        for above in self.tree.line(&on.class) {
             if let Some(types) = self.tree.self_attrs.get(&(*above, attr)) {
-                insert(found, types.iter().copied());
+                if types.iter().any(|one| one.is_open || one.is_own) {
+                    insert(found, self.tree.resolved(types, &self.tree.given(on, *above)));
+                } else {
+                    insert(found, types.iter().cloned());
+                }
                 // What a class sets hides what those above it do.
                 if !types.is_empty() {
                     return;
@@ -1021,23 +1365,99 @@ impl<'t, 'f> Reader<'t, 'f> {
         let mut found = TypeSet::new();
         match self.file.nodes[node as usize] {
             Node::Name(_) | Node::Super => {}
+            Node::Await(of) => {
+                for one in self.known_types(of, locals) {
+                    self.awaited(one, &mut found);
+                }
+            }
+            Node::Item(of) => {
+                for one in self.known_types(of, locals) {
+                    self.item(&one, &mut found);
+                }
+            }
+            Node::Index(of, at) => {
+                for one in self.known_types(of, locals) {
+                    self.at_key(one, at, &mut found);
+                }
+            }
+            Node::Part(of, at) => {
+                for one in self.known_types(of, locals) {
+                    match tree.shape(&one) {
+                        Some((Shape::Tuple, args)) => {
+                            let part = args.as_ref().and_then(|args| args.get(at as usize));
+                            insert(&mut found, part.into_iter().flatten().cloned());
+                        }
+                        None if tree.fields.contains_key(&one.class) => {
+                            self.field(&one, at, &mut found);
+                        }
+                        _ => self.item(&one, &mut found),
+                    }
+                }
+            }
+            Node::List(of) => {
+                let types = self.kept_types(of, locals);
+                found.extend((!types.is_empty()).then(|| list_of(types)));
+            }
+            Node::Dict(of) => {
+                let types = self.kept_types(of, locals);
+                found.extend((!types.is_empty()).then(|| dict_of(TypeSet::new(), types)));
+            }
+            Node::Tuple(start, end) => {
+                let items = &self.file.items[start as usize..end as usize];
+                let parts: Vec<_> =
+                    items.iter().map(|item| self.kept_types(*item, locals)).collect();
+                if parts.iter().any(|types| !types.is_empty()) {
+                    found.push(tuple_of(parts));
+                }
+            }
+            Node::Cast(types) => {
+                let scope = self.file.scopes.get(self.scope as usize);
+                let cls = scope.and_then(|scope| scope.cls);
+                let given = cls.map_or_else(Given::default, |cls| tree.given(&self.own(cls), cls));
+                found = tree.resolved(self.written(types), &given);
+            }
+            Node::Matched(class, of) => {
+                for one in self.known_types(of, locals) {
+                    insert(&mut found, self.narrowed(&one, class));
+                }
+                if found.is_empty() {
+                    found.push(Type::value(class));
+                }
+            }
+            Node::Field(of, at) => {
+                for one in self.known_types(of, locals) {
+                    self.field(&one, at, &mut found);
+                }
+            }
             Node::Call(path, func) => {
                 for one in self.known_types(func, locals) {
                     if one.kind == Kind::Class {
                         insert(&mut found, [Type { kind: Kind::Value, ..one }]);
+                    } else if let Some(key) = tree.nearest(one.class, sym("__call__")) {
+                        tree.returned(key, Some(&one), &mut found);
+                    } else if let Some((Shape::Callable, args)) = tree.shape(&one) {
+                        let given = args.as_ref().and_then(|args| args.get(1));
+                        insert(&mut found, given.into_iter().flatten().cloned());
                     }
                 }
                 for (key, on) in self.callees(func, locals) {
                     let mut returned = TypeSet::new();
-                    tree.returned(key, on, &mut returned);
                     // A class below may give another.
-                    let is_sure = on.is_none_or(|on| on.is_exact);
+                    let is_sure = on.as_ref().is_none_or(|on| on.is_exact);
+                    tree.returned(key, on.as_ref(), &mut returned);
                     insert(
                         &mut found,
                         returned
                             .into_iter()
                             .map(|one| Type { is_exact: one.is_exact && is_sure, ..one }),
                     );
+                }
+                if found.is_empty()
+                    && let Some(Node::Attr(owner, name)) = self.file.nodes.get(func as usize)
+                {
+                    for on in self.receivers(*owner, locals) {
+                        self.of_container(&on, *name, &mut found);
+                    }
                 }
                 // `return super().__enter__()`, of a class out of the tree.
                 if found.is_empty() {
@@ -1066,13 +1486,13 @@ impl<'t, 'f> Reader<'t, 'f> {
                 }
                 if tree.attrs.contains_key(&attr) {
                     for on in self.receivers(owner, locals) {
-                        self.own_attr(on.class, attr, &mut found);
+                        self.own_attr(&on, attr, &mut found);
                     }
                 }
                 if tree.definers.contains_key(&attr) {
                     for (key, on) in self.callees(node, locals) {
                         if tree.scope(tree.defined_by[key as usize][0]).is_property {
-                            tree.returned(key, on, &mut found);
+                            tree.returned(key, on.as_ref(), &mut found);
                         }
                     }
                 }
@@ -1087,6 +1507,147 @@ impl<'t, 'f> Reader<'t, 'f> {
             }
         }
         found
+    }
+
+    /// The types of what a container is made with.
+    fn kept_types(&mut self, node: u32, locals: &Locals) -> TypeSet {
+        let types = self.known_types(node, locals).into_iter();
+        types.map(|one| Type { is_exact: false, is_own: false, ..one }).collect()
+    }
+
+    /// Adds what waiting for a value gives, which is the value if nothing says otherwise: a call of
+    /// an async function has the types that waiting for it gives.
+    fn awaited(&self, one: Type, found: &mut TypeSet) {
+        if let Some(key) = self.tree.nearest(one.class, sym("__await__")) {
+            // `Generator[Any, Any, Client]`.
+            let mut returned = TypeSet::new();
+            self.tree.returned(key, Some(&one), &mut returned);
+            insert(found, returned.iter().filter_map(|one| one.args().get(2)).flatten().cloned());
+        } else if let Some((Shape::Awaited(at), args)) = self.tree.shape(&one) {
+            let given = args.as_ref().and_then(|args| args.get(at));
+            insert(found, given.into_iter().flatten().cloned());
+        } else {
+            insert(found, [one]);
+        }
+    }
+
+    /// Adds what going through a value gives.
+    fn item(&self, one: &Type, found: &mut TypeSet) {
+        if one.kind != Kind::Value {
+            return;
+        }
+        let tree = self.tree;
+        for name in ["__iter__", "__aiter__"] {
+            let Some(key) = tree.nearest(one.class, sym(name)) else { continue };
+            let mut through = TypeSet::new();
+            tree.returned(key, Some(one), &mut through);
+            for through in through {
+                for name in ["__next__", "__anext__"] {
+                    if let Some(key) = tree.nearest(through.class, sym(name)) {
+                        tree.returned(key, Some(&through), found);
+                    }
+                }
+                if let Some((Shape::Items, args)) = tree.shape(&through) {
+                    insert(found, args.iter().filter_map(|args| args.first()).flatten().cloned());
+                }
+            }
+            return;
+        }
+        let Some((shape, Some(args))) = tree.shape(one) else { return };
+        match shape {
+            Shape::Items | Shape::Mapping => insert(found, args.iter().take(1).flatten().cloned()),
+            Shape::Tuple => insert(found, args.iter().flatten().cloned()),
+            Shape::Pairs => insert(found, [tuple_of(args.to_vec())]),
+            Shape::Awaited(_) | Shape::Entered | Shape::Callable => {}
+        }
+    }
+
+    /// Adds what a value has at a key.
+    fn at_key(&self, one: Type, at: u32, found: &mut TypeSet) {
+        if one.kind == Kind::Class {
+            // `Box[int]`.
+            return insert(found, [one]);
+        }
+        if let Some(key) = self.tree.nearest(one.class, sym("__getitem__")) {
+            return self.tree.returned(key, Some(&one), found);
+        }
+        let Some((shape, Some(args))) = self.tree.shape(&one) else { return };
+        match shape {
+            Shape::Mapping => insert(found, args.iter().skip(1).take(1).flatten().cloned()),
+            Shape::Tuple if (at as usize) < args.len() => {
+                insert(found, args[at as usize].iter().cloned());
+            }
+            Shape::Items | Shape::Tuple => self.item(&one, found),
+            _ => {}
+        }
+    }
+
+    /// Adds what a method of a container of Python gives.
+    fn of_container(&self, on: &Type, name: Sym, found: &mut TypeSet) {
+        if on.kind != Kind::Value {
+            return;
+        }
+        let Some((shape, Some(args))) = self.tree.shape(on) else { return };
+        let is = |names: &[&str]| names.iter().any(|one| sym(one) == name);
+        let arg = |at: usize| args.get(at).cloned().unwrap_or_default();
+        match shape {
+            Shape::Items if is(&["get", "get_nowait", "pop", "popleft"]) => insert(found, arg(0)),
+            Shape::Items | Shape::Mapping if is(&["copy"]) => insert(found, [on.clone()]),
+            Shape::Mapping if is(&["get", "pop", "setdefault"]) => insert(found, arg(1)),
+            Shape::Mapping if is(&["values"]) => insert(found, [list_of(arg(1))]),
+            Shape::Mapping if is(&["keys"]) => insert(found, [list_of(arg(0))]),
+            Shape::Mapping if is(&["popitem"]) => insert(found, [tuple_of(args.to_vec())]),
+            Shape::Mapping if is(&["items"]) => {
+                let pair = SmallVec::from_iter([tuple_of(args.to_vec())]);
+                insert(found, [list_of(pair)]);
+            }
+            Shape::Awaited(at) if is(&["result"]) => insert(found, arg(at)),
+            _ => {}
+        }
+    }
+
+    /// What a value is if it is also of a class.
+    fn narrowed(&self, one: &Type, class: Sym) -> Option<Type> {
+        let tree = self.tree;
+        if one.kind != Kind::Value {
+            return None;
+        }
+        if tree.line(&one.class).contains(&class) {
+            return Some(one.clone());
+        }
+        let is_below = tree.line(&class).contains(&one.class);
+        let (true, Some(params)) = (is_below, tree.params.get(&class)) else { return None };
+        // `Ok[T]` is a `Result[T, Never]`, and so an `Ok[Room]` if a `Result[Room, Never]`.
+        let passed = tree.given.get(&(class, one.class))?.as_ref()?;
+        let args = params.iter().map(|param| {
+            let is_param = |types: &TypeSet| matches!(&types[..], [only] if only.class == *param);
+            let at = passed.iter().position(is_param);
+            at.and_then(|at| one.args().get(at)).cloned().unwrap_or_default()
+        });
+        Some(Type::value(class).with(args.collect()))
+    }
+
+    /// Adds what a class pattern finds at a position of a value.
+    fn field(&self, one: &Type, at: u32, found: &mut TypeSet) {
+        let tree = self.tree;
+        if tree.shapes.contains_key(&one.class) || is_plain(one.class) {
+            // `case str(name)`.
+            return insert(found, [one.clone()]);
+        }
+        let mut names: SmallVec<[Sym; 4]> = SmallVec::new();
+        for class in tree.line(&one.class).iter().rev() {
+            for name in tree.fields.get(class).into_iter().copied().flatten() {
+                if !names.contains(name) {
+                    names.push(*name);
+                }
+            }
+        }
+        if let Some(name) = names.get(at as usize) {
+            self.own_attr(one, *name, found);
+        } else if let (false, 0, [only]) = (tree.bases.contains_key(&one.class), at, one.args()) {
+            // `case Ok(room)` of an `Ok[Room]` out of the tree.
+            insert(found, only.iter().cloned());
+        }
     }
 
     /// Adds the class of the method being read if a node is `super().__enter__`.
@@ -1139,7 +1700,9 @@ impl<'t, 'f> Reader<'t, 'f> {
                     NO_KEY
                 } else {
                     for on in self.receivers(owner, locals) {
-                        found.extend(tree.nearest(on.class, name).map(|key| (key, Some(on))));
+                        if let Some(key) = tree.nearest(on.class, name) {
+                            found.push((key, Some(on)));
+                        }
                     }
                     NO_KEY
                 }
@@ -1157,7 +1720,7 @@ impl<'t, 'f> Reader<'t, 'f> {
         let Some(handed) = self.file.handed.get(read.handed as usize) else { return false };
         let tree = self.tree;
         let callees = self.callees(handed.func, locals);
-        let spawns = |key: Key, on: Option<Type>| {
+        let spawns = |key: Key, on: Option<&Type>| {
             let scope = tree.scope(tree.defined_by[key as usize][0]);
             let first = scope.params.first().map(|first| first.name);
             let is_bound =
@@ -1169,7 +1732,9 @@ impl<'t, 'f> Reader<'t, 'f> {
         };
         !callees.is_empty()
             && callees.iter().all(|(key, on)| {
-                let Some(on) = on.filter(|on| !on.is_exact) else { return spawns(*key, *on) };
+                let Some(on) = on.as_ref().filter(|on| !on.is_exact) else {
+                    return spawns(*key, on.as_ref());
+                };
                 let name = tree.scope(tree.defined_by[*key as usize][0]).name;
                 let mut every = SmallVec::new();
                 self.method(on, name, &mut every);
@@ -1179,6 +1744,10 @@ impl<'t, 'f> Reader<'t, 'f> {
 
     /// The types of an expression, taking an attribute's from any class where need be.
     fn possible_types(&mut self, node: u32, cls: Option<Sym>, locals: &Locals) -> TypeSet {
+        if let Node::Await(of) = self.file.nodes[node as usize] {
+            let known = self.known_types(node, locals);
+            return if known.is_empty() { self.possible_types(of, cls, locals) } else { known };
+        }
         let Node::Attr(owner, attr) = self.file.nodes[node as usize] else {
             return self.known_types(node, locals);
         };
@@ -1189,7 +1758,7 @@ impl<'t, 'f> Reader<'t, 'f> {
         let Some(anywhere) = self.tree.attrs.get(&attr) else { return known };
         if let (Some(cls), true) = (cls, self.is_self(owner)) {
             let mut found = TypeSet::new();
-            self.own_attr(cls, attr, &mut found);
+            self.own_attr(&self.own(cls), attr, &mut found);
             if !found.is_empty() {
                 return found;
             }
@@ -1227,6 +1796,10 @@ impl<'t, 'f> Reader<'t, 'f> {
             let types = self.known_types(node, locals);
             for one in &types {
                 mask |= tree.class_mask(one.class, called, hits);
+            }
+            if let Node::Await(of) = self.file.nodes[node as usize] {
+                node = of;
+                continue;
             }
             let Node::Attr(owner, attr) = self.file.nodes[node as usize] else { break };
             if types.is_empty()
@@ -1266,7 +1839,7 @@ impl<'t, 'f> Reader<'t, 'f> {
     }
 
     /// Adds the methods a call on a value may run.
-    fn method(&mut self, on: Type, name: Sym, found: &mut SmallVec<[Target; 4]>) {
+    fn method(&mut self, on: &Type, name: Sym, found: &mut SmallVec<[Target; 4]>) {
         let tree = self.tree;
         let own = |key: Key| tree.target(key, (on.class, on.is_exact));
         if on.is_exact {
@@ -1307,11 +1880,11 @@ impl<'t, 'f> Reader<'t, 'f> {
                 match one.kind {
                     Kind::Class => {
                         for name in ["__init__", "__post_init__", "__new__"] {
-                            self.method(one, sym(name), &mut reached.targets);
+                            self.method(&one, sym(name), &mut reached.targets);
                         }
                     }
                     // `self.scorer(x)`, if it is not a method.
-                    Kind::Value => self.method(one, sym("__call__"), &mut reached.targets),
+                    Kind::Value => self.method(&one, sym("__call__"), &mut reached.targets),
                     Kind::Context => {}
                 }
             }
@@ -1339,7 +1912,7 @@ impl<'t, 'f> Reader<'t, 'f> {
                     let cls = self.file.scopes[scope as usize].cls;
                     for on in self.possible_types(owner, cls, locals) {
                         if on.kind != Kind::Context {
-                            self.method(on, attr, &mut reached.targets);
+                            self.method(&on, attr, &mut reached.targets);
                         }
                     }
                 }
@@ -1451,7 +2024,7 @@ impl<'t, 'f> Reader<'t, 'f> {
                         && !self
                             .known_types(owner, locals)
                             .iter()
-                            .any(|one| self.tree.is_class(one.class))
+                            .any(|one| one.args.is_some() || self.tree.is_class(one.class))
             }
             Node::Name(name) => {
                 locals.contains_key(&name)
@@ -1459,9 +2032,9 @@ impl<'t, 'f> Reader<'t, 'f> {
                     && !self
                         .known_types(read.node, locals)
                         .iter()
-                        .any(|one| self.tree.is_class(one.class))
+                        .any(|one| one.args.is_some() || self.tree.is_class(one.class))
             }
-            Node::Call(..) | Node::Super | Node::Either(..) => false,
+            _ => false,
         }
     }
 }

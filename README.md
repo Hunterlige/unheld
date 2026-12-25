@@ -143,6 +143,9 @@ enter an object, if the class of the value is known. unheld takes it from:
 - annotations: of parameters, variables, attributes and what a function returns
 - what is built: `client = Client()` in a function, a module or a class, or as `self.client`
 - what a function without an annotation returns: `def client(): return Client()`
+- what a generic is given: an item of a `list[Client]`, a value of a `dict[str, Client]`, what
+  `Repo[Client]().get()` returns if `get` is `-> T`, and aliases of these
+- patterns: `case Client() as client`, and `case Ok(client)` of an `Ok[Client]`
 
 A method called on a value may also be the one a subclass overrides it with, unless the value was
 just built. An inherited method runs as the class it was called on: if `Note.delete()` comes from
@@ -190,8 +193,8 @@ keeps it from running there. Give the function an exception if so.
 
 It does not see:
 
-- a value whose type it cannot tell, such as an element of a container or what a registry gives;
-  `coverage` counts the calls made on one
+- a value whose type it cannot tell, such as an element of a plain `list`, or what a function returns
+  if that depends on its arguments; `coverage` counts the calls made on one
 - a class that satisfies a `Protocol` without subclassing it
 - files nested more deeply than Python itself allows, which it skips
 - a task that a function starts and returns, such as `return create_task(self.sync())`, if the caller
