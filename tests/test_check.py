@@ -1,4 +1,7 @@
 import dataclasses
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -1108,3 +1111,51 @@ def test_the_order_of_the_files_changes_nothing(package: Path):
     ]
     assert len(reports[0].violations) == 2
     assert len({str(report) for report in reports}) == 1
+
+
+NESTED = {
+    "brackets": lambda n: "(" * n + "1" + ")" * n,
+    "lists": lambda n: "[" * n + "]" * n,
+    "operators": lambda n: "+".join("a" * n),
+    "signs": lambda n: "-" * n + "1",
+    "attributes": lambda n: "a" + ".b" * n,
+    "calls": lambda n: "a" + "()" * n,
+    "lambdas": lambda n: "lambda:" * n + "1",
+    "choices": lambda n: "a if a else " * n + "a",
+}
+
+
+@pytest.mark.parametrize("nested", NESTED.values(), ids=NESTED)
+def test_code_nested_too_deeply_is_skipped(report, nested):
+    found = report(f"x = {nested(60_000)}\ndef f(session): ...")
+    [skipped] = found.skipped
+    assert (skipped.path.name, skipped.reason) == ("main.py", "nested too deeply")
+
+
+@pytest.mark.parametrize("nested", NESTED.values(), ids=NESTED)
+def test_code_nested_as_python_allows_is_read(report, nested):
+    assert not report(f"x = {nested(190)}\n" * 100 + "def f(session): ...").skipped
+
+
+def test_a_quoted_annotation_nested_too_deeply_says_nothing(report):
+    nested = "list[" * 60_000 + "int" + "]" * 60_000
+    assert not report(f"def f(session, x: '{nested}'): x.go()").skipped
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_it_works_in_a_forked_process(package: Path):
+    # In a process of its own, since a hang must not outlive the test.
+    code = """
+import os, signal, sys, unheld
+rule = unheld.Rule("r", unheld.Held("s", passed_as=("session",)), ("time.sleep",))
+check = lambda: unheld.check([sys.argv[1]], root=sys.argv[1], rules=[rule])
+check()
+child = os.fork()
+if child == 0:
+    signal.alarm(10)
+    check()
+    os._exit(0)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+"""
+    command = [sys.executable, "-c", code, str(package)]
+    assert subprocess.run(command, check=False).returncode == 0

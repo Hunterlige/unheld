@@ -1186,7 +1186,11 @@ fn each_type(annotation: &Expr, found: &mut dyn FnMut(&Expr)) {
             one => each_type(one, found),
         },
         Expr::StringLiteral(quoted) => {
-            if let Ok(parsed) = parse_expression(quoted.value.to_str()) {
+            let quoted = quoted.value.to_str();
+            // Longer than any type, and long enough to nest too deeply.
+            if quoted.len() < 10_000
+                && let Ok(parsed) = parse_expression(quoted)
+            {
                 each_type(parsed.expr(), found);
             }
         }

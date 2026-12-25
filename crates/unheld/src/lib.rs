@@ -18,13 +18,13 @@
 //! ```
 
 mod config;
+mod depth;
 mod facts;
 mod link;
 mod roots;
 mod sym;
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use rayon::prelude::*;
 use ruff_python_parser::parse_module;
@@ -124,19 +124,17 @@ pub fn check(roots: &[PathBuf], paths: &[PathBuf], rules: &[Rule]) -> Result<Rep
     let mut paths = paths.to_vec();
     paths.sort_unstable();
     paths.dedup();
-    pool().install(|| run(roots, &paths, rules, &config))
+    pool()?.install(|| run(roots, &paths, rules, &config))
 }
 
-/// Threads with room for the deepest expression the parser accepts.
-fn pool() -> &'static rayon::ThreadPool {
-    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .thread_name(|index| format!("unheld-{index}"))
-            .stack_size(16 << 20)
-            .build()
-            .expect("the system can start threads")
-    })
+/// Threads for one check. Kept ones would be missing in a process forked later, which would wait for
+/// them forever.
+fn pool() -> Result<rayon::ThreadPool, Error> {
+    rayon::ThreadPoolBuilder::new()
+        .thread_name(|index| format!("unheld-{index}"))
+        .stack_size(depth::STACK_SIZE)
+        .build()
+        .map_err(|error| Error::Config(format!("cannot start threads: {error}")))
 }
 
 enum Read {
@@ -286,6 +284,10 @@ fn read_file(index: usize, path: &Path, roots: &[Root], config: &Config) -> Resu
         })?,
     };
     let (module, is_package) = module_name(&relative);
+    if depth::is_too_deep(&source) {
+        let reason = "nested too deeply".to_owned();
+        return Ok(Read::Skipped(SkippedFile { path: path.to_owned(), line: None, reason }));
+    }
     Ok(match parse_module(&source) {
         Ok(parsed) => {
             let facts = extract(config, module, is_package, parsed.suite(), source.len());
