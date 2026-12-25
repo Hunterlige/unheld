@@ -135,6 +135,22 @@ A name matches the last parts of what the code writes or imports, and can start 
 
 `Redis` is any class of that name; `redis.Redis` is only the one from `redis`, however it is imported.
 
+### What it follows
+
+A call is followed through functions, methods, `super()`, constructors and the `with` blocks that
+enter an object, if the class of the value is known. unheld takes it from:
+
+- annotations: of parameters, variables, attributes and what a function returns
+- what is built: `client = Client()` in a function, a module or a class, or as `self.client`
+- what a function without an annotation returns: `def client(): return Client()`
+
+A method called on a value may also be the one a subclass overrides it with, unless the value was
+just built.
+
+An HTTP client is not held while it makes its own requests: `*_session` in `opened_by` does not mean
+`with http_session() as client`, if the rule forbids the requests of what it opens. A name without a
+`*` always counts.
+
 ### What runs while it is held
 
 A function passed to a call counts as run if the call's result is awaited, returned or used.
@@ -168,10 +184,18 @@ you fix must leave the file. From Python, pass their `key` to `Report.accept`.
 
 ## Limitations
 
-unheld does not see:
+unheld does not evaluate conditions: a call counts even if a setting, an argument or an earlier check
+keeps it from running there. Give the function an exception if so. A method inherited by several
+classes may also be followed into an override of another of them.
 
-- a value whose type it cannot tell, such as an element of a container; `coverage` counts the calls
-  made on one
+It does not see:
+
+- a value whose type it cannot tell, such as an element of a container or what a registry gives;
+  `coverage` counts the calls made on one
+- a class that satisfies a `Protocol` without subclassing it
+- files nested more deeply than Python itself allows, which it skips
+- a task that a function starts and returns, such as `return create_task(self.sync())`, if the caller
+  waits for it
 - a function run right away by a call whose result is dropped, such as `each(items, self.save)`
 - a thing held without a block or a decorator, such as by `lock.acquire()`
 

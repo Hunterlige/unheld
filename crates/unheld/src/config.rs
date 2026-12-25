@@ -105,6 +105,11 @@ pub(crate) struct Names {
 }
 
 impl Names {
+    /// Whether every name found has a `*`.
+    pub fn are_globs(&self, found: &[u32]) -> bool {
+        found.iter().all(|index| self.listed[*index as usize].1.contains('*'))
+    }
+
     fn add(&mut self, rule: usize, name: &str) -> Result<(), String> {
         let pattern = Pattern::new(name)?;
         let index = self.listed.len() as u32;

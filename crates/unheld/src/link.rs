@@ -9,14 +9,51 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::config::{Class, Config, Mask, Rule, What};
-use crate::facts::{ClassPath, FileFacts, Local, Node, Ref, UNKNOWN};
+use crate::facts::{Argument, ClassPath, FileFacts, From, Local, Node, Param, Ref, UNKNOWN};
 use crate::sym::{EMPTY, Sym, join, sym};
 
 /// A function by what calls it: a method of a class, a module function, or a nested function.
 type Key = u32;
 const NO_KEY: Key = u32::MAX;
 
-type TypeSet = SmallVec<[Sym; 2]>;
+/// What a value may be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Type {
+    class: Sym,
+    kind: Kind,
+    /// Whether it is of the class itself, and not of one below it.
+    is_exact: bool,
+    /// Whether it is what the method that gives it was called on, or of its class.
+    is_own: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// An instance of the class.
+    Value,
+    /// The class itself.
+    Class,
+    /// Something that gives an instance of it when entered.
+    Context,
+}
+
+impl Type {
+    /// An instance of a class, or of one below it.
+    fn value(class: Sym) -> Self {
+        Type { class, kind: Kind::Value, is_exact: false, is_own: false }
+    }
+
+    /// A class by its name.
+    fn class(class: Sym) -> Self {
+        Type { class, kind: Kind::Class, is_exact: true, is_own: false }
+    }
+}
+
+type TypeSet = SmallVec<[Type; 2]>;
+/// More than a value has, unless code is generated.
+const MAX_TYPES: usize = 64;
+/// More classes than one has above it, unless code is generated.
+const MAX_ABOVE: usize = 1_000;
 type Locals = FxHashMap<Sym, TypeSet>;
 
 /// A function, by file and by scope in it.
@@ -90,6 +127,8 @@ struct Tree<'f> {
     definers: FxHashMap<Sym, Vec<(Sym, Key)>>,
     /// Every class below each one that has any, found when first asked for.
     families: FxHashMap<Sym, OnceLock<FxHashSet<Sym>>>,
+    /// Each class and those above it, in the order Python looks for a method.
+    lines: FxHashMap<Sym, OnceLock<Vec<Sym>>>,
     self_attrs: FxHashMap<(Sym, Sym), TypeSet>,
     attrs: FxHashMap<Sym, Attr>,
     /// The key of each scope, by file.
@@ -99,6 +138,12 @@ struct Tree<'f> {
     /// The scopes that define each key.
     defined_by: Vec<SmallVec<[At; 1]>>,
     outside: Outside,
+    /// The types of what each function returns, by key.
+    returns: Vec<TypeSet>,
+    /// The types of the variables of each module.
+    globals: FxHashMap<(u32, Sym), TypeSet>,
+    /// `typing.Self`, by the paths it has.
+    own: [Sym; 2],
 }
 
 /// What rules forbid that no function of the tree stands for.
@@ -205,12 +250,7 @@ fn resolve_classes(files: &mut [FileFacts], config: &Config) -> ClassNames {
     files.par_iter_mut().for_each(|file| {
         file.types.iter_mut().for_each(|class| *class = names.at(*class));
         for node in &mut file.nodes {
-            if let Node::Call(class) = node {
-                *class = names.at(*class);
-            }
-        }
-        for local in file.scopes.iter_mut().flat_map(|scope| &mut scope.locals) {
-            if let Local::Built(_, class) = local {
+            if let Node::Call(class, _) = node {
                 *class = names.at(*class);
             }
         }
@@ -272,6 +312,7 @@ impl Imports<'_> {
             } else {
                 file.stars
                     .iter()
+                    .rev()
                     .filter(|star| self.modules.contains_key(star))
                     .for_each(|star| add(*star, name));
             }
@@ -280,12 +321,16 @@ impl Imports<'_> {
     }
 }
 
-fn insert(types: &mut TypeSet, added: &[Sym]) {
-    for name in added {
-        if !types.contains(name) {
-            types.push(*name);
+fn insert(types: &mut TypeSet, added: impl IntoIterator<Item = Type>) {
+    for one in added {
+        if types.len() < MAX_TYPES && !types.contains(&one) {
+            types.push(one);
         }
     }
+}
+
+fn values(classes: &[Sym]) -> impl Iterator<Item = Type> {
+    classes.iter().map(|class| Type::value(*class))
 }
 
 impl<'f> Tree<'f> {
@@ -299,12 +344,16 @@ impl<'f> Tree<'f> {
             methods: FxHashMap::default(),
             definers: FxHashMap::default(),
             families: FxHashMap::default(),
+            lines: FxHashMap::default(),
             self_attrs: FxHashMap::default(),
             attrs: FxHashMap::default(),
             keys: Vec::with_capacity(files.len()),
             nested: Vec::with_capacity(files.len()),
             defined_by: Vec::new(),
             outside: Outside::default(),
+            returns: Vec::new(),
+            globals: FxHashMap::default(),
+            own: ["typing", "typing_extensions"].map(|module| join(sym(module), sym("Self"))),
         };
         for (index, file) in files.iter().enumerate() {
             tree.modules.insert(file.module, index as u32);
@@ -322,12 +371,303 @@ impl<'f> Tree<'f> {
         for file in files {
             for attr in &file.attrs {
                 let types = attr.types.map_or(&[][..], |types| file.types(types));
-                insert(tree.self_attrs.entry((attr.cls, attr.attr)).or_default(), types);
-                insert(&mut tree.attrs.entry(attr.attr).or_default().types, types);
+                insert(tree.self_attrs.entry((attr.cls, attr.attr)).or_default(), values(types));
+                insert(&mut tree.attrs.entry(attr.attr).or_default().types, values(types));
             }
         }
+        tree.returns = vec![TypeSet::new(); tree.defined_by.len()];
+        for (index, file) in files.iter().enumerate() {
+            for (scope, key) in file.scopes.iter().zip(&tree.keys[index]) {
+                if let Some(returns) = scope.returns {
+                    let is_own = |class: &Sym| tree.own.contains(class);
+                    let types = file.types(returns).iter();
+                    let types =
+                        types.map(|class| Type { is_own: is_own(class), ..Type::value(*class) });
+                    insert(&mut tree.returns[*key as usize], types);
+                }
+            }
+            for global in &file.globals {
+                let types = global.types.map_or(&[][..], |types| file.types(types));
+                insert(tree.globals.entry((index as u32, global.name)).or_default(), values(types));
+            }
+        }
+        tree.lines = tree.bases.keys().map(|class| (*class, OnceLock::new())).collect();
         tree.families = tree.subclasses.keys().map(|class| (*class, OnceLock::new())).collect();
         tree
+    }
+
+    /// Finds the types of what is not annotated, each from others, until they tell no more.
+    fn infer(&mut self) {
+        /// What a node gives its types to.
+        #[derive(Clone, Copy)]
+        enum Slot {
+            Attr(Sym, Sym),
+            Global(Sym),
+            Returned(Key),
+        }
+        let mut pending: Vec<(u32, Vec<(From, Slot)>)> = self
+            .files
+            .iter()
+            .enumerate()
+            .map(|(index, file)| {
+                let attrs = file.attrs.iter().filter(|attr| attr.types.is_none());
+                let globals = file.globals.iter().filter(|global| global.types.is_none());
+                let returned = file.scopes.iter().enumerate().flat_map(|(scope, known)| {
+                    let slot = Slot::Returned(self.keys[index][scope]);
+                    let from = move |node: &u32| (From { scope: scope as u32, node: *node }, slot);
+                    known.returned.iter().map(from)
+                });
+                let mut slots: Vec<_> = attrs
+                    .map(|attr| (attr.from, Slot::Attr(attr.cls, attr.attr)))
+                    .chain(globals.map(|global| (global.from, Slot::Global(global.name))))
+                    .chain(returned)
+                    .filter(|(from, _)| from.node != UNKNOWN)
+                    .collect();
+                slots.sort_by_key(|(from, _)| from.scope);
+                (index as u32, slots)
+            })
+            .collect();
+        pending.retain(|(_, slots)| !slots.is_empty());
+        // More than any chain of functions that return what others do.
+        for _ in 0..32 {
+            let tree = &*self;
+            let found: Vec<(u32, Slot, TypeSet)> = pending
+                .par_iter()
+                .flat_map_iter(|(index, slots)| {
+                    let mut reader = Reader::new(tree, *index);
+                    let mut scope = UNKNOWN;
+                    let mut locals = Locals::default();
+                    let mut found = Vec::new();
+                    for (from, slot) in slots {
+                        if from.scope != scope {
+                            scope = from.scope;
+                            locals = reader.locals(scope);
+                        }
+                        let mut types = reader.known_types(from.node, &locals);
+                        // What an unknown function gives says nothing elsewhere.
+                        types.retain(|one| {
+                            one.is_own || tree.is_class(one.class) || tree.is_named(one.class)
+                        });
+                        if !types.is_empty() {
+                            found.push((*index, *slot, types));
+                        }
+                    }
+                    found
+                })
+                .collect();
+            let mut is_done = true;
+            for (index, slot, types) in found {
+                let known = match slot {
+                    Slot::Attr(cls, attr) => self.self_attrs.entry((cls, attr)).or_default(),
+                    Slot::Global(name) => self.globals.entry((index, name)).or_default(),
+                    Slot::Returned(key) => &mut self.returns[key as usize],
+                };
+                let before = known.len();
+                insert(
+                    known,
+                    types.into_iter().map(|one| match slot {
+                        Slot::Returned(_) => one,
+                        // Another may be put there, by a class below or from outside.
+                        Slot::Attr(..) => Type { is_exact: false, is_own: false, ..one },
+                        Slot::Global(_) => Type { is_own: false, ..one },
+                    }),
+                );
+                is_done &= known.len() == before;
+            }
+            if is_done {
+                break;
+            }
+        }
+    }
+
+    /// A class and those above it, in the order Python looks for a method.
+    fn line<'t>(&'t self, class: &'t Sym) -> &'t [Sym] {
+        let Some(line) = self.lines.get(class) else { return std::slice::from_ref(class) };
+        line.get_or_init(|| {
+            let line = self.any_line(class);
+            let has_several =
+                |class: &Sym| self.bases.get(class).is_some_and(|bases| bases.len() > 1);
+            if line.len() < 200 && line.iter().any(has_several) {
+                return self.merged(*class, &mut FxHashMap::default()).unwrap_or(line);
+            }
+            line
+        })
+    }
+
+    /// The order Python gives a class and those above it, unless it refuses them.
+    fn merged(&self, class: Sym, known: &mut FxHashMap<Sym, Option<Vec<Sym>>>) -> Option<Vec<Sym>> {
+        if let Some(line) = known.get(&class) {
+            return line.clone();
+        }
+        // What a class above itself finds.
+        known.insert(class, None);
+        let bases = self.bases.get(&class).map_or(&[][..], Vec::as_slice);
+        let mut lines = Vec::with_capacity(bases.len() + 1);
+        for base in bases {
+            lines.push(self.merged(*base, known)?);
+        }
+        lines.push(bases.to_vec());
+        lines.iter_mut().for_each(|line| line.reverse());
+        let mut found = vec![class];
+        loop {
+            lines.retain(|line| !line.is_empty());
+            if lines.is_empty() {
+                break;
+            }
+            // Each line is backwards, so its first class is the last.
+            let next = lines
+                .iter()
+                .filter_map(|line| line.last().copied())
+                .find(|first| lines.iter().all(|line| !line[..line.len() - 1].contains(first)))?;
+            found.push(next);
+            for line in &mut lines {
+                line.pop_if(|first| *first == next);
+            }
+        }
+        known.insert(class, Some(found.clone()));
+        Some(found)
+    }
+
+    /// A class and those above it, each before what is above it.
+    fn any_line(&self, class: &Sym) -> Vec<Sym> {
+        let bases = |class: &Sym| self.bases.get(class).map_or(&[][..], Vec::as_slice);
+        let mut seen = FxHashSet::from_iter([*class]);
+        let mut next = vec![(*class, bases(class).len())];
+        let mut found = Vec::new();
+        // Each class after all that is above it, the last bases first, and then backwards.
+        while let Some((class, left)) = next.last_mut() {
+            if *left == 0 {
+                found.push(*class);
+                next.pop();
+                continue;
+            }
+            *left -= 1;
+            let base = bases(class)[*left];
+            if seen.len() < MAX_ABOVE && seen.insert(base) {
+                next.push((base, bases(&base).len()));
+            }
+        }
+        found.reverse();
+        found
+    }
+
+    /// The method a class has by a name, its own or one it inherits.
+    fn nearest(&self, class: Sym, name: Sym) -> Option<Key> {
+        if let Some(key) = self.methods.get(&(class, name)) {
+            return Some(*key);
+        }
+        if !self.definers.contains_key(&name) {
+            return None;
+        }
+        self.above(class, name)
+    }
+
+    /// The method a class inherits.
+    fn above(&self, class: Sym, name: Sym) -> Option<Key> {
+        let line = self.line(&class).iter().skip(1);
+        line.filter_map(|above| self.methods.get(&(*above, name)).copied()).next()
+    }
+
+    /// The methods `super()` in a class stands for: what it inherits, or what a class below it has
+    /// next from another base.
+    fn supers(&self, class: Sym, name: Sym) -> SmallVec<[Key; 2]> {
+        let mut found: SmallVec<[Key; 2]> = self.above(class, name).into_iter().collect();
+        if self.definers.contains_key(&name) {
+            for below in self.below(class).into_iter().flatten() {
+                let after = self.line(below).iter().skip_while(|one| **one != class).skip(1);
+                let next = after.filter_map(|one| self.methods.get(&(*one, name))).next();
+                if let Some(next) = next
+                    && !found.contains(next)
+                {
+                    found.push(*next);
+                }
+            }
+        }
+        // In the same order on each run.
+        found.sort_unstable();
+        found
+    }
+
+    /// What calling a function gives, on a value or a class if it is a method.
+    fn returned(&self, key: Key, on: Option<Type>, found: &mut TypeSet) {
+        let is_context = self.scope(self.defined_by[key as usize][0]).is_context;
+        insert(
+            found,
+            self.returns[key as usize].iter().map(|returned| {
+                let kind = if is_context { Kind::Context } else { returned.kind };
+                match on {
+                    Some(on) if returned.is_own => Type { kind, ..on },
+                    _ => Type { kind, ..*returned },
+                }
+            }),
+        );
+    }
+
+    /// Whether a rule forbids calls through a class out of the tree.
+    fn is_named(&self, class: Sym) -> bool {
+        self.outside.classes.contains_key(&class) || self.outside.owners.contains(&class)
+    }
+
+    fn is_class(&self, path: Sym) -> bool {
+        self.bases.contains_key(&path) || self.names.foreign.contains(&path)
+    }
+
+    /// Looks for a name in a file, and then where the file imports it from.
+    fn follow<T>(&self, file: u32, name: Sym, find: impl Fn(u32, Sym) -> Option<T>) -> Option<T> {
+        let mut places: SmallVec<[(u32, Sym); 4]> = SmallVec::from_slice(&[(file, name)]);
+        let mut next = 0;
+        // Longer than any chain of re-exports.
+        while next < places.len().min(256) {
+            let (file, name) = places[next];
+            next += 1;
+            if let Some(found) = find(file, name) {
+                return Some(found);
+            }
+            let facts = &self.files[file as usize];
+            let mut add = |origin: &Sym, name: Sym| {
+                if let Some(origin) = self.modules.get(origin)
+                    && !places.contains(&(*origin, name))
+                {
+                    places.push((*origin, name));
+                }
+            };
+            match facts.bindings.get(&name) {
+                Some(binding) => {
+                    if let Some(imported) = binding.imported {
+                        add(&binding.origin, imported);
+                    }
+                }
+                // The last one binds it.
+                None => facts.stars.iter().rev().for_each(|star| add(star, name)),
+            }
+        }
+        None
+    }
+
+    /// The types of a name of a module: a variable of it, or a class.
+    fn named(&self, file: u32, name: Sym) -> TypeSet {
+        let found = self.follow(file, name, |file, name| {
+            let facts = &self.files[file as usize];
+            let binding = facts.bindings.get(&name);
+            let path = binding.map_or_else(|| join(facts.module, name), |binding| binding.full);
+            let class = self.names.at(path);
+            if let Some(types) = self.globals.get(&(file, name)) {
+                // `Client = None` may only be for when the import of it fails.
+                let is_other =
+                    types.is_empty() && (binding.is_some() || self.bases.contains_key(&class));
+                if !is_other {
+                    return Some(types.clone());
+                }
+            }
+            // Named as a class is, but a variable of the tree may be too.
+            let is_outside = binding.is_none_or(|binding| {
+                binding.imported.is_none() || !self.modules.contains_key(&binding.origin)
+            });
+            let is_known = self.bases.contains_key(&class)
+                || is_outside && self.names.foreign.contains(&class);
+            is_known.then(|| SmallVec::from_slice(&[Type::class(class)]))
+        });
+        found.unwrap_or_default()
     }
 
     /// Finds the attributes that hold a class rules name, on whichever class they are.
@@ -342,12 +682,9 @@ impl<'f> Tree<'f> {
             if types.is_empty() || cleared.contains(attr) {
                 continue;
             }
-            let holds_one = types.iter().any(|class| {
-                *is_named.entry(*class).or_insert_with(|| {
-                    self.ancestors(*class).iter().any(|class| {
-                        self.outside.classes.contains_key(class)
-                            || self.outside.owners.contains(class)
-                    })
+            let holds_one = types.iter().any(|one| {
+                *is_named.entry(one.class).or_insert_with(|| {
+                    self.line(&one.class).iter().any(|class| self.is_named(*class))
                 })
             });
             if holds_one {
@@ -367,26 +704,29 @@ impl<'f> Tree<'f> {
         }
     }
 
+    /// The rules that a class is a client to: they forbid every call through it, or its requests.
+    fn client_mask(&self, class: Sym) -> Mask {
+        self.line(&class).iter().fold(0, |mask, class| {
+            let every = self.outside.classes.get(class).copied().unwrap_or(0);
+            let request = self.outside.methods.get(&(*class, sym("request"))).copied();
+            mask | every | request.unwrap_or(0)
+        })
+    }
+
     /// The rules that forbid calling a method of a class, if no function of the tree is it.
     fn class_mask(&self, class: Sym, method: Sym, hits: &mut Hits) -> Mask {
         if !self.outside.has_classes() {
             return 0;
         }
         let mut mask = 0;
-        let mut classes: TypeSet = SmallVec::from_slice(&[class]);
-        let mut next = 0;
-        while next < classes.len() {
-            let class = classes[next];
-            next += 1;
-            mask |= self.outside.classes.get(&class).copied().unwrap_or(0);
-            if let Some(known) = self.outside.methods.get(&(class, method)) {
+        for class in self.line(&class) {
+            mask |= self.outside.classes.get(class).copied().unwrap_or(0);
+            if let Some(known) = self.outside.methods.get(&(*class, method)) {
                 mask |= known;
-                hits.push(join(class, method));
+                hits.push(join(*class, method));
             }
-            if !self.methods.contains_key(&(class, method))
-                && let Some(bases) = self.bases.get(&class)
-            {
-                insert(&mut classes, bases);
+            if self.methods.contains_key(&(*class, method)) {
+                break;
             }
         }
         mask
@@ -395,22 +735,21 @@ impl<'f> Tree<'f> {
     /// The definitions a method called on a class may run: its own or the nearest above it, and
     /// those that override it below.
     fn dispatched(&self, class: Sym, name: Sym) -> SmallVec<[Key; 2]> {
-        let mut keys = SmallVec::<[Key; 2]>::new();
-        let mut above: TypeSet = SmallVec::from_slice(&[class]);
-        let mut next = 0;
-        while next < above.len() {
-            let class = above[next];
-            next += 1;
-            if let Some(key) = self.methods.get(&(class, name)) {
-                keys.push(*key);
-            } else if let Some(bases) = self.bases.get(&class) {
-                insert(&mut above, bases);
-            }
-        }
+        let mut keys: SmallVec<[Key; 2]> = self.nearest(class, name).into_iter().collect();
         let own = keys.len();
         if let (Some(family), Some(definers)) = (self.below(class), self.definers.get(&name)) {
             for (below, key) in definers {
-                if family.contains(below) && !keys[..own].contains(key) {
+                let is_below = family.contains(below)
+                    // A class below may also inherit it from another base, as from a mixin.
+                    || self.below(*below).is_some_and(|others| {
+                        let (few, many) =
+                            if others.len() < family.len() { (others, family) } else { (family, others) };
+                        few.iter().any(|class| {
+                            many.contains(class)
+                                && self.nearest(*class, name) == Some(*key)
+                        })
+                    });
+                if is_below && !keys[..own].contains(key) {
                     keys.push(*key);
                 }
             }
@@ -442,18 +781,6 @@ impl<'f> Tree<'f> {
         self.nested.push(nested);
     }
 
-    fn ancestors(&self, cls: Sym) -> TypeSet {
-        let mut found: TypeSet = SmallVec::from_slice(&[cls]);
-        let mut next = 0;
-        while next < found.len() {
-            if let Some(bases) = self.bases.get(&found[next]) {
-                insert(&mut found, bases);
-            }
-            next += 1;
-        }
-        found
-    }
-
     /// Every class below one, if there is any.
     fn below(&self, class: Sym) -> Option<&FxHashSet<Sym>> {
         let family = self.families.get(&class)?;
@@ -476,20 +803,12 @@ impl<'f> Tree<'f> {
     }
 
     /// The module-level function a name in a file refers to, following imports.
-    fn function(&self, mut file: u32, mut name: Sym) -> Key {
-        // Longer than any chain of re-exports, and a bound on a cycle of them.
-        for _ in 0..64 {
-            let facts = &self.files[file as usize];
-            if let Some(scope) = facts.functions.get(&name) {
-                return self.keys[file as usize][*scope as usize];
-            }
-            let Some(binding) = facts.bindings.get(&name) else { return NO_KEY };
-            let Some(imported) = binding.imported else { return NO_KEY };
-            let Some(origin) = self.modules.get(&binding.origin) else { return NO_KEY };
-            file = *origin;
-            name = imported;
-        }
-        NO_KEY
+    fn function(&self, file: u32, name: Sym) -> Key {
+        let found = self.follow(file, name, |file, name| {
+            let scope = self.files[file as usize].functions.get(&name)?;
+            Some(self.keys[file as usize][*scope as usize])
+        });
+        found.unwrap_or(NO_KEY)
     }
 
     fn scope(&self, at: At) -> &'f crate::facts::Scope {
@@ -514,9 +833,13 @@ struct Reader<'t, 'f> {
     tree: &'t Tree<'f>,
     index: u32,
     file: &'f FileFacts,
-    ancestors: FxHashMap<Sym, TypeSet>,
     /// Keys of a method by the class it is called on.
     calls: FxHashMap<(Sym, Sym), SmallVec<[Key; 2]>>,
+    /// And of one called on `super()` in a class.
+    supers: FxHashMap<(Sym, Sym), SmallVec<[Key; 2]>>,
+    /// The function `locals` last read, and the types of its nodes.
+    scope: u32,
+    known: FxHashMap<u32, TypeSet>,
 }
 
 impl<'t, 'f> Reader<'t, 'f> {
@@ -525,39 +848,108 @@ impl<'t, 'f> Reader<'t, 'f> {
             tree,
             index,
             file: &tree.files[index as usize],
-            ancestors: FxHashMap::default(),
             calls: FxHashMap::default(),
+            supers: FxHashMap::default(),
+            scope: UNKNOWN,
+            known: FxHashMap::default(),
         }
     }
 
     /// The types of the names in a function, which can read those of the one around it.
-    fn locals(&self, scope: u32) -> Locals {
-        let scope = &self.file.scopes[scope as usize];
+    ///
+    /// What is read next is read in that function.
+    fn locals(&mut self, index: u32) -> Locals {
+        self.known.clear();
+        self.scope = index;
+        if index == UNKNOWN {
+            return Locals::default();
+        }
+        let file = self.file;
+        let scope = &file.scopes[index as usize];
         let mut locals = scope.enclosing.map_or_else(Locals::default, |outer| self.locals(outer));
+        self.scope = index;
+        // A function's own names hide those around it.
+        for local in &scope.locals {
+            let (Local::Annotated(name, _)
+            | Local::Given(name, _)
+            | Local::Entered(name, _)
+            | Local::Set(name)
+            | Local::Class(name, _)) = local;
+            if !scope.nonlocals.contains(name) {
+                locals.remove(name);
+            }
+        }
         for param in &scope.params {
-            locals.insert(param.name, SmallVec::from_slice(self.file.types(param.types)));
+            locals.insert(param.name, values(file.types(param.types)).collect());
+        }
+        if let Some(cls) = scope.cls {
+            let own = Type { is_own: true, ..Type::value(cls) };
+            locals.insert(sym("self"), SmallVec::from_slice(&[own]));
+            if scope.is_method && scope.params.first().is_some_and(|first| first.name == sym("cls"))
+            {
+                let own = Type { kind: Kind::Class, ..own };
+                locals.insert(sym("cls"), SmallVec::from_slice(&[own]));
+            }
         }
         // Backwards, so that a name annotated twice has the type it was first given.
         for local in scope.locals.iter().rev() {
-            match local {
-                Local::Annotated(name, types) => {
-                    locals.insert(*name, SmallVec::from_slice(self.file.types(*types)));
-                }
-                Local::Built(name, cls) => insert(locals.entry(*name).or_default(), &[*cls]),
+            if let Local::Annotated(name, types) = local {
+                locals.insert(*name, values(file.types(*types)).collect());
             }
         }
-        if let Some(cls) = scope.cls {
-            locals.insert(sym("self"), SmallVec::from_slice(&[cls]));
+        for local in &scope.locals {
+            self.known.clear();
+            let (name, types) = match *local {
+                Local::Annotated(..) => continue,
+                Local::Set(name) => (name, TypeSet::new()),
+                Local::Class(name, class) => (name, SmallVec::from_slice(&[Type::class(class)])),
+                Local::Given(name, node) => (name, self.known_types(node, &locals)),
+                Local::Entered(name, node) => (name, self.entered_types(node, &locals)),
+            };
+            // `client = client or Client()` may keep any other.
+            let is_param = |param: &Param| param.name == name;
+            let is_exact =
+                types.iter().any(|one| one.is_exact) && !scope.params.iter().any(is_param);
+            let known = locals.entry(name).or_default();
+            insert(
+                known,
+                types.into_iter().map(|one| Type { is_exact: one.is_exact && is_exact, ..one }),
+            );
         }
+        self.known.clear();
         locals
     }
 
-    fn own_attr(&mut self, cls: Sym, attr: Sym, found: &mut TypeSet) {
-        let tree = self.tree;
-        let ancestors = self.ancestors.entry(cls).or_insert_with(|| tree.ancestors(cls));
-        for ancestor in ancestors.iter() {
-            if let Some(types) = tree.self_attrs.get(&(*ancestor, attr)) {
-                insert(found, types);
+    /// The types of what entering a value gives, which is itself if nothing says otherwise.
+    fn entered_types(&mut self, node: u32, locals: &Locals) -> TypeSet {
+        let mut found = TypeSet::new();
+        for one in self.known_types(node, locals) {
+            if one.kind == Kind::Context {
+                insert(&mut found, [Type { kind: Kind::Value, ..one }]);
+                continue;
+            }
+            let mut is_defined = false;
+            for name in ["__enter__", "__aenter__"] {
+                if let Some(key) = self.tree.nearest(one.class, sym(name)) {
+                    is_defined = true;
+                    self.tree.returned(key, Some(one), &mut found);
+                }
+            }
+            if !is_defined {
+                insert(&mut found, [one]);
+            }
+        }
+        found
+    }
+
+    fn own_attr(&self, cls: Sym, attr: Sym, found: &mut TypeSet) {
+        for above in self.tree.line(&cls) {
+            if let Some(types) = self.tree.self_attrs.get(&(*above, attr)) {
+                insert(found, types.iter().copied());
+                // What a class sets hides what those above it do.
+                if !types.is_empty() {
+                    return;
+                }
             }
         }
     }
@@ -567,19 +959,179 @@ impl<'t, 'f> Reader<'t, 'f> {
         if node == UNKNOWN {
             return TypeSet::new();
         }
+        if let Node::Name(name) = self.file.nodes[node as usize] {
+            return match locals.get(&name) {
+                Some(types) => types.clone(),
+                None => self.tree.named(self.index, name),
+            };
+        }
+        if let Some(known) = self.known.get(&node) {
+            return known.clone();
+        }
+        let types = self.types_of(node, locals);
+        self.known.insert(node, types.clone());
+        types
+    }
+
+    fn types_of(&mut self, node: u32, locals: &Locals) -> TypeSet {
+        let tree = self.tree;
+        let mut found = TypeSet::new();
         match self.file.nodes[node as usize] {
-            Node::Name(name) => locals.get(&name).cloned().unwrap_or_default(),
-            Node::Call(name) => SmallVec::from_slice(&[name]),
-            Node::Attr(owner, attr) => {
-                let mut found = TypeSet::new();
-                if self.tree.attrs.contains_key(&attr) {
-                    for cls in self.known_types(owner, locals) {
-                        self.own_attr(cls, attr, &mut found);
+            Node::Name(_) | Node::Super => {}
+            Node::Call(path, func) => {
+                for one in self.known_types(func, locals) {
+                    if one.kind == Kind::Class {
+                        insert(&mut found, [Type { kind: Kind::Value, ..one }]);
                     }
                 }
-                found
+                for (key, on) in self.callees(func, locals) {
+                    let mut returned = TypeSet::new();
+                    tree.returned(key, on, &mut returned);
+                    // A class below may give another.
+                    let is_sure = on.is_none_or(|on| on.is_exact);
+                    insert(
+                        &mut found,
+                        returned
+                            .into_iter()
+                            .map(|one| Type { is_exact: one.is_exact && is_sure, ..one }),
+                    );
+                }
+                // `return super().__enter__()`, of a class out of the tree.
+                if found.is_empty() {
+                    self.entered_above(func, &mut found);
+                }
+                let is_local = func != UNKNOWN
+                    && matches!(self.file.nodes[func as usize], Node::Name(name) if locals.contains_key(&name));
+                if found.is_empty() && path != EMPTY && !is_local {
+                    found.push(Type { is_exact: tree.is_class(path), ..Type::value(path) });
+                }
+            }
+            Node::Either(one, other) => {
+                let (one, other) = (self.known_types(one, locals), self.known_types(other, locals));
+                let is_sure = !one.is_empty() && !other.is_empty();
+                let types = one.into_iter().chain(other);
+                insert(
+                    &mut found,
+                    types.map(|one| Type { is_exact: one.is_exact && is_sure, ..one }),
+                );
+            }
+            Node::Attr(owner, attr) => {
+                if let Some(module) = self.imported_path(owner, locals)
+                    && let Some(module) = tree.modules.get(&module)
+                {
+                    return tree.named(*module, attr);
+                }
+                if tree.attrs.contains_key(&attr) {
+                    for on in self.receivers(owner, locals) {
+                        self.own_attr(on.class, attr, &mut found);
+                    }
+                }
+                if tree.definers.contains_key(&attr) {
+                    for (key, on) in self.callees(node, locals) {
+                        if tree.scope(tree.defined_by[key as usize][0]).is_property {
+                            tree.returned(key, on, &mut found);
+                        }
+                    }
+                }
+                if found.is_empty() {
+                    for on in self.receivers(owner, locals) {
+                        let inner = join(on.class, attr);
+                        if tree.bases.contains_key(&inner) {
+                            insert(&mut found, [Type::class(inner)]);
+                        }
+                    }
+                }
             }
         }
+        found
+    }
+
+    /// Adds the class of the method being read if a node is `super().__enter__`.
+    fn entered_above(&self, func: u32, found: &mut TypeSet) {
+        let nodes = &self.file.nodes;
+        if let Some(Node::Attr(owner, name)) = nodes.get(func as usize)
+            && let Some(Node::Super) = nodes.get(*owner as usize)
+            && (*name == sym("__enter__") || *name == sym("__aenter__"))
+            && let Some(cls) = self.file.scopes.get(self.scope as usize).and_then(|scope| scope.cls)
+        {
+            found.push(Type { is_own: true, ..Type::value(cls) });
+        }
+    }
+
+    /// The types of what methods are called on.
+    fn receivers(&mut self, node: u32, locals: &Locals) -> TypeSet {
+        let mut types = self.known_types(node, locals);
+        types.retain(|one| one.kind != Kind::Context);
+        types
+    }
+
+    /// The functions of the tree a node surely is, each with what it is called on.
+    fn callees(&mut self, func: u32, locals: &Locals) -> SmallVec<[(Key, Option<Type>); 2]> {
+        let tree = self.tree;
+        let mut found = SmallVec::new();
+        if func == UNKNOWN {
+            return found;
+        }
+        let key = match self.file.nodes[func as usize] {
+            Node::Name(name) => match self.nested(self.scope, name) {
+                Some(key) => key,
+                None if locals.contains_key(&name) => NO_KEY,
+                None => tree.function(self.index, name),
+            },
+            Node::Attr(owner, name) if owner != UNKNOWN => {
+                if let Some(module) = self.imported_path(owner, locals)
+                    && let Some(module) = tree.modules.get(&module)
+                {
+                    tree.function(*module, name)
+                } else if !tree.definers.contains_key(&name) {
+                    NO_KEY
+                } else if let Node::Super = self.file.nodes[owner as usize] {
+                    let cls = self.file.scopes.get(self.scope as usize).and_then(|scope| scope.cls);
+                    if let Some(cls) = cls
+                        && let Some(key) = tree.above(cls, name)
+                    {
+                        let own = Type { is_own: true, ..Type::value(cls) };
+                        found.push((key, Some(own)));
+                    }
+                    NO_KEY
+                } else {
+                    for on in self.receivers(owner, locals) {
+                        found.extend(tree.nearest(on.class, name).map(|key| (key, Some(on))));
+                    }
+                    NO_KEY
+                }
+            }
+            _ => NO_KEY,
+        };
+        if key != NO_KEY {
+            found.push((key, None));
+        }
+        found
+    }
+
+    /// Whether a call is handed to a function that runs it in a task it does not wait for.
+    fn is_spawned(&mut self, read: &Ref, locals: &Locals) -> bool {
+        let Some(handed) = self.file.handed.get(read.handed as usize) else { return false };
+        let tree = self.tree;
+        let callees = self.callees(handed.func, locals);
+        let spawns = |key: Key, on: Option<Type>| {
+            let scope = tree.scope(tree.defined_by[key as usize][0]);
+            let first = scope.params.first().map(|first| first.name);
+            let is_bound =
+                on.is_some() && first.is_some_and(|name| name == sym("self") || name == sym("cls"));
+            scope.spawns.iter().any(|(name, position)| match handed.argument {
+                Argument::Name(argument) => argument == *name,
+                Argument::Position(at) => *position == Some(at + usize::from(is_bound)),
+            })
+        };
+        !callees.is_empty()
+            && callees.iter().all(|(key, on)| {
+                let Some(on) = on.filter(|on| !on.is_exact) else { return spawns(*key, *on) };
+                let name = tree.scope(tree.defined_by[*key as usize][0]).name;
+                let mut every = SmallVec::new();
+                self.method(on, name, &mut every);
+                every.iter().all(|key| spawns(*key, Some(on)))
+            })
     }
 
     /// The types of an expression, taking an attribute's from any class where need be.
@@ -587,10 +1139,11 @@ impl<'t, 'f> Reader<'t, 'f> {
         let Node::Attr(owner, attr) = self.file.nodes[node as usize] else {
             return self.known_types(node, locals);
         };
-        let Some(anywhere) = self.tree.attrs.get(&attr) else { return TypeSet::new() };
-        if self.is_foreign(owner, locals) {
-            return self.known_types(node, locals);
+        let known = self.known_types(node, locals);
+        if !known.is_empty() || self.is_foreign(owner, locals) {
+            return known;
         }
+        let Some(anywhere) = self.tree.attrs.get(&attr) else { return known };
         if let (Some(cls), true) = (cls, self.is_self(owner)) {
             let mut found = TypeSet::new();
             self.own_attr(cls, attr, &mut found);
@@ -609,16 +1162,15 @@ impl<'t, 'f> Reader<'t, 'f> {
     /// Whether a value is surely of classes out of the tree, whose attributes are not known.
     fn is_foreign(&mut self, node: u32, locals: &Locals) -> bool {
         let types = self.known_types(node, locals);
-        !types.is_empty() && types.iter().all(|class| self.tree.names.foreign.contains(class))
+        !types.is_empty() && types.iter().all(|one| self.tree.names.foreign.contains(&one.class))
     }
 
     /// Whether a class the value is known to have sets the attribute, to something untyped if the
     /// attribute has no known type.
     fn sets_attr(&mut self, owner: u32, attr: Sym, locals: &Locals) -> bool {
         let tree = self.tree;
-        self.known_types(owner, locals).into_iter().any(|cls| {
-            let ancestors = self.ancestors.entry(cls).or_insert_with(|| tree.ancestors(cls));
-            ancestors.iter().any(|ancestor| tree.self_attrs.contains_key(&(*ancestor, attr)))
+        self.known_types(owner, locals).into_iter().any(|one| {
+            tree.line(&one.class).iter().any(|above| tree.self_attrs.contains_key(&(*above, attr)))
         })
     }
 
@@ -630,8 +1182,8 @@ impl<'t, 'f> Reader<'t, 'f> {
         let mut called = method;
         while node != UNKNOWN {
             let types = self.known_types(node, locals);
-            for class in &types {
-                mask |= tree.class_mask(*class, called, hits);
+            for one in &types {
+                mask |= tree.class_mask(one.class, called, hits);
             }
             let Node::Attr(owner, attr) = self.file.nodes[node as usize] else { break };
             if types.is_empty()
@@ -643,7 +1195,7 @@ impl<'t, 'f> Reader<'t, 'f> {
                 let anywhere = known.iter().fold(Mask::MAX, |mask, types| {
                     mask & types
                         .iter()
-                        .fold(0, |mask, class| mask | tree.class_mask(*class, called, &mut found))
+                        .fold(0, |mask, one| mask | tree.class_mask(one.class, called, &mut found))
                 });
                 if anywhere != 0 {
                     mask |= anywhere;
@@ -659,7 +1211,7 @@ impl<'t, 'f> Reader<'t, 'f> {
 
     /// The path of what a dotted name stands for, if an import binds its first part.
     fn imported_path(&self, node: u32, locals: &Locals) -> Option<Sym> {
-        match self.file.nodes[node as usize] {
+        match *self.file.nodes.get(node as usize)? {
             Node::Name(name) if !locals.contains_key(&name) => {
                 self.file.bindings.get(&name).map(|binding| binding.full)
             }
@@ -670,23 +1222,58 @@ impl<'t, 'f> Reader<'t, 'f> {
         }
     }
 
-    fn method(&mut self, cls: Sym, name: Sym) -> &[Key] {
+    /// Adds the methods a call on a value may run.
+    fn method(&mut self, on: Type, name: Sym, found: &mut SmallVec<[Key; 4]>) {
         let tree = self.tree;
-        self.calls.entry((cls, name)).or_insert_with(|| tree.dispatched(cls, name))
+        if on.is_exact {
+            found.extend(tree.nearest(on.class, name));
+        } else {
+            let known = self.calls.entry((on.class, name));
+            found.extend_from_slice(known.or_insert_with(|| tree.dispatched(on.class, name)));
+        }
     }
 
     fn reached(&mut self, read: &Ref, scope: u32, locals: &Locals) -> Reached {
         let mut reached = Reached::default();
         let tree = self.tree;
+        if read.called {
+            for one in self.known_types(read.node, locals) {
+                match one.kind {
+                    Kind::Class => {
+                        for name in ["__init__", "__post_init__", "__new__"] {
+                            self.method(one, sym(name), &mut reached.keys);
+                        }
+                    }
+                    // `self.scorer(x)`, if it is not a method.
+                    Kind::Value => self.method(one, sym("__call__"), &mut reached.keys),
+                    Kind::Context => {}
+                }
+            }
+        }
         match self.file.nodes[read.node as usize] {
             Node::Attr(owner, attr) => {
                 if owner == UNKNOWN {
                     return reached;
                 }
+                if let Node::Super = self.file.nodes[owner as usize] {
+                    let cls = self.file.scopes[scope as usize].cls;
+                    let Some(cls) = cls else { return reached };
+                    let supers = self.supers.entry((cls, attr));
+                    let supers = supers.or_insert_with(|| tree.supers(cls, attr));
+                    reached.keys.extend_from_slice(supers);
+                    if read.called {
+                        for base in tree.bases.get(&cls).into_iter().flatten() {
+                            reached.outside |= tree.class_mask(*base, attr, &mut reached.hits);
+                        }
+                    }
+                    return reached;
+                }
                 if tree.definers.contains_key(&attr) {
                     let cls = self.file.scopes[scope as usize].cls;
-                    for typed in self.possible_types(owner, cls, locals) {
-                        reached.keys.extend_from_slice(self.method(typed, attr));
+                    for on in self.possible_types(owner, cls, locals) {
+                        if on.kind != Kind::Context {
+                            self.method(on, attr, &mut reached.keys);
+                        }
                     }
                 }
                 if read.called && tree.outside.has_classes() {
@@ -722,10 +1309,11 @@ impl<'t, 'f> Reader<'t, 'f> {
             }
             _ => {}
         }
-        if read.idle && read.spawned {
+        let is_spawned = self.is_spawned(read, locals);
+        if read.idle && read.spawned || is_spawned {
             reached.outside = 0;
         }
-        if read.idle || read.value {
+        if read.idle || read.value || is_spawned {
             reached.keys.retain(|key| {
                 tree.defined_by[*key as usize].iter().any(|at| {
                     let scope = tree.scope(*at);
@@ -739,7 +1327,7 @@ impl<'t, 'f> Reader<'t, 'f> {
     /// The function of this name defined in a function or in one around it.
     fn nested(&self, scope: u32, name: Sym) -> Option<Key> {
         let nested = &self.tree.nested[self.index as usize];
-        let mut around = (!nested.is_empty()).then_some(scope);
+        let mut around = (!nested.is_empty() && scope != UNKNOWN).then_some(scope);
         while let Some(scope) = around {
             if let Some(key) = nested.get(&(scope, name)) {
                 return Some(*key);
@@ -771,19 +1359,42 @@ impl<'t, 'f> Reader<'t, 'f> {
         }
     }
 
+    /// Whether a value is, or is in, a module, and not a variable of one of the tree.
+    fn is_outside(&self, node: u32, locals: &Locals) -> bool {
+        let Some(path) = self.imported_path(node, locals) else { return false };
+        let is_variable = match self.file.nodes[node as usize] {
+            Node::Name(name) => self.file.bindings.get(&name).is_some_and(|binding| {
+                binding.imported.is_some() && self.tree.modules.contains_key(&binding.origin)
+            }),
+            Node::Attr(owner, _) => self
+                .imported_path(owner, locals)
+                .is_some_and(|module| self.tree.modules.contains_key(&module)),
+            _ => false,
+        };
+        !is_variable || self.tree.modules.contains_key(&path)
+    }
+
     /// Whether nothing says what a call is made on.
-    fn is_unresolved(&mut self, read: &Ref, locals: &Locals) -> bool {
+    fn is_unresolved(&mut self, read: &Ref, scope: u32, locals: &Locals) -> bool {
         match self.file.nodes[read.node as usize] {
             Node::Attr(owner, _) => {
                 owner == UNKNOWN
-                    || self.imported_path(owner, locals).is_none()
-                        && !self.known_types(owner, locals).iter().any(|class| {
-                            self.tree.bases.contains_key(class)
-                                || self.tree.names.foreign.contains(class)
-                        })
+                    || !matches!(self.file.nodes[owner as usize], Node::Super)
+                        && !self.is_outside(owner, locals)
+                        && !self
+                            .known_types(owner, locals)
+                            .iter()
+                            .any(|one| self.tree.is_class(one.class))
             }
-            Node::Name(name) => locals.contains_key(&name),
-            Node::Call(_) => false,
+            Node::Name(name) => {
+                locals.contains_key(&name)
+                    && self.nested(scope, name).is_none()
+                    && !self
+                        .known_types(read.node, locals)
+                        .iter()
+                        .any(|one| self.tree.is_class(one.class))
+            }
+            Node::Call(..) | Node::Super | Node::Either(..) => false,
         }
     }
 }
@@ -803,6 +1414,7 @@ pub(crate) fn link(files: &mut [FileFacts], config: &Config, rules: &[Rule]) -> 
     let mut linked = Linked::default();
     let mut seeds = vec![Vec::<Key>::new(); rules.len()];
     let called = forbid(&mut tree, config, &mut seeds, &mut linked);
+    tree.infer();
     tree.forbid_attrs();
     let tree = tree;
 
@@ -949,7 +1561,7 @@ fn forbid(
                     seeds.extend(tree.dispatched(class, name));
                 }
                 What::Method(_, name) => {
-                    let is_inherited = tree.ancestors(class).iter().any(|above| {
+                    let is_inherited = tree.line(&class).iter().any(|above| {
                         !tree.bases.contains_key(above)
                             || tree.methods.contains_key(&(*above, name))
                     });
@@ -1166,12 +1778,19 @@ fn check(
             let mut found = Found::default();
             let mut holds: Vec<_> =
                 tree.scope(at).holds.iter().filter(|hold| hold.mask & bit != 0).collect();
-            found.coverage.held = holds.len();
             // The outermost first, since it is held the longest.
             holds.sort_by_key(|hold| (hold.refs.0, std::cmp::Reverse(hold.refs.1), hold.at));
             let mut reader = Reader::new(tree, at.file);
             let locals = reader.locals(at.scope);
+            // A client is not held while it makes its own requests, though a glob matches it.
+            holds.retain(|hold| {
+                let opened = reader.known_types(hold.guessed, &locals);
+                opened.is_empty()
+                    || !opened.iter().all(|one| tree.client_mask(one.class) & bit != 0)
+            });
+            found.coverage.held = holds.len();
             let mut seen = FxHashSet::default();
+            let mut entered = FxHashSet::default();
             for hold in holds {
                 for read in reader.file.refs(at.scope, hold.refs) {
                     if !seen.insert((read.node, read.start, read.end)) {
@@ -1181,11 +1800,11 @@ fn check(
                     for key in &reached.keys {
                         found.needed.extend(spared.get(key).into_iter().flatten());
                     }
-                    if read.called {
+                    if read.called && !read.entered {
                         found.coverage.calls += 1;
                         let is_lost = reached.keys.is_empty()
                             && reached.outside == 0
-                            && reader.is_unresolved(read, &locals);
+                            && reader.is_unresolved(read, at.scope, &locals);
                         found.coverage.unresolved += usize::from(is_lost);
                     }
                     let nearest = reached
@@ -1208,7 +1827,10 @@ fn check(
                         held_at: hold.at,
                         via,
                     };
-                    found.violations.push((violation, is_excepted(at)));
+                    // Entering and leaving are both written as the one `with`.
+                    if !read.entered || entered.insert((read.start, read.end)) {
+                        found.violations.push((violation, is_excepted(at)));
+                    }
                 }
             }
             found

@@ -594,6 +594,9 @@ def body(report):
         "t = Thread(target=slow); t.start()",
         "t = Thread(target=slow); t.start(); return t",
         "future = pool.submit(slow); future.add_done_callback(print)",
+        "return queue.enqueue(slow)",
+        "t = Thread(target=slow); t.start(); return t is None",
+        "t = Thread(target=slow); t.start(); return t.is_alive()",
         "return Task(run=slow)",
     ],
 )
@@ -1159,3 +1162,658 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
 """
     command = [sys.executable, "-c", code, str(package)]
     assert subprocess.run(command, check=False).returncode == 0
+
+
+CLIENTS = """
+import requests
+from typing import Self
+from contextlib import contextmanager
+
+class Client:
+    def __init__(self, url=None): ...
+    def go(self): requests.get("u")
+    def same(self) -> Self: ...
+    def itself(self): return self
+    @classmethod
+    def make(cls): return cls()
+    @staticmethod
+    def now(): requests.get("u")
+    @property
+    def inner(self): return Client()
+
+class Slow:
+    def __init__(self): requests.get("u")
+
+class Sub(Slow): ...
+
+class Entered:
+    def __enter__(self): requests.get("u")
+    async def __aexit__(self, *args): requests.get("u")
+
+class Pool:
+    def __enter__(self) -> Client: ...
+    def __exit__(self, *args): ...
+
+class Holder:
+    client = Client()
+
+    def __init__(self, client):
+        made = make()
+        self.made = made
+        self.other = self._build()
+
+    def _build(self): return Client()
+
+def make() -> Client: ...
+def infer(): return Client()
+def chain(): return infer()
+async def later() -> Client: ...
+@contextmanager
+def opened():
+    client = Client()
+    yield client
+@contextmanager
+def typed() -> Iterator[Client]: ...
+def maybe() -> Client | None: ...
+
+client = Client()
+made = chain()
+annotated: Client = build()
+lazy = None
+
+def get_lazy():
+    global lazy
+    if lazy is None:
+        lazy = Client()
+    return lazy
+"""
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "make().go()",
+        "c = make(); c.go()",
+        "c = infer(); c.go()",
+        "c = chain(); c.go()",
+        "c = await later(); c.go()",
+        "(await later()).go()",
+        "c = maybe(); c.go()",
+        "with opened() as c: c.go()",
+        "with typed() as c: c.go()",
+        "with Pool() as c: c.go()",
+        "Client().go()",
+        "make().same().go()",
+        "make().itself().go()",
+        "make().inner.go()",
+        "Client.make().go()",
+        "Client.now()",
+        "Slow()",
+        "Sub()",
+        "clients.Slow()",
+        "client.go()",
+        "made.go()",
+        "annotated.go()",
+        "clients.client.go()",
+        "clients.make().go()",
+        "get_lazy().go()",
+        "c = client; c.go()",
+        "c = client; d = c; d.go()",
+        "Holder(1).client.go()",
+        "Holder(1).made.go()",
+        "Holder(1).other.go()",
+        "c = Holder(1).other; c.go()",
+        "c = None or client; c.go()",
+        "(client if session else None).go()",
+        "if c := make(): c.go()",
+        "with Entered(): ...",
+        "async with Entered(): ...",
+    ],
+)
+def test_the_type_of_a_value_is_followed(report, body: str):
+    app = f"import clients\nfrom clients import *\nfrom clients import {NAMES}\n"
+    app += f"async def f(session):\n    {body}"
+    assert not report(app, clients=CLIENTS).ok
+
+
+NAMES = "Client, Slow, Sub, Entered, Pool, Holder, make, infer, chain, later, opened, typed, maybe"
+NAMES += ", client, made, annotated, get_lazy"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "client = other(); client.go()",
+        "for client in others: client.go()",
+        "Client()",
+        "make()",
+        "Pool()",
+        "c = Holder; c.go()",
+    ],
+)
+def test_a_value_of_another_type_is_not(report, body: str):
+    app = f"from clients import {NAMES}\nasync def f(session):\n    {body}"
+    assert report(app, clients=CLIENTS).ok
+
+
+def test_super_runs_only_what_is_above(report):
+    app = """
+import requests
+
+class Base:
+    def go(self): {base}
+class Loud(Base):
+    def go(self): requests.get("u")
+class Quiet(Base):
+    def go(self): ...
+    def f(self, session): super().go()
+"""
+    assert report(app.format(base="...")).ok
+    assert only(report(app.format(base="requests.get(1)"))).call == "super().go"
+
+
+def test_what_a_with_opens_next_is_opened_while_held(report):
+    app = """
+import requests
+
+class Synced:
+    def __enter__(self): requests.get("u")
+
+def f():
+    with {items}: ...
+"""
+    rule = dataclasses.replace(opens(("atomic",)), forbids=unheld.HTTP)
+    assert report(app.format(items="Synced(), atomic()"), rule=rule).ok
+    assert only(report(app.format(items="atomic(), Synced()"), rule=rule)).line == 8
+
+
+def test_a_method_a_subclass_has_from_a_mixin_is_followed(report):
+    app = """
+import requests
+
+class Integration: ...
+class Trees:
+    def trees(self): requests.get("u")
+class GitHub(Integration, Trees): ...
+class Other: ...
+
+def f(session, one: {cls}): one.trees()
+"""
+    assert not report(app.format(cls="Integration")).ok
+    assert report(app.format(cls="Other")).ok
+
+
+def test_a_task_that_is_only_looked_at_is_not_waited_for(report):
+    app = """
+import asyncio, requests
+
+class Flusher:
+    async def flush(self): requests.get("u")
+
+    def start(self, session):
+        task = self.task
+        if task is None or task.done():
+            self.task = asyncio.create_task(self.flush())
+"""
+    assert report(app).ok
+
+
+def test_calling_an_object_runs_its_call(report):
+    app = """
+import requests
+
+class Scorer:
+    def __call__(self): requests.get("u")
+    def run(self, session): self()
+
+class Owner:
+    def __init__(self): self.scorer = Scorer()
+    def f(self, session): self.scorer()
+
+def g(session): Scorer()
+"""
+    assert [found.call for found in report(app).violations] == ["self", "self.scorer"]
+
+
+def test_a_variable_named_like_a_class_is_not_one(report):
+    others = {
+        "tables": "import requests\nclass Table:\n    def go(self): requests.get(1)\n"
+        "Things = Table()\nOthers = unknown()",
+    }
+    app = "from tables import Things, Others\ndef f(session): {}.go()"
+    assert not report(app.format("Things"), **others).ok
+    [covered] = report(app.format("Others"), **others).coverage
+    assert (covered.calls, covered.unresolved) == (1, 1)
+
+
+SLOW = """
+import asyncio, requests
+from contextlib import contextmanager
+from typing import TypeVar
+T = TypeVar("T")
+class Quick:
+    def __init__(self, *a): ...
+    def go(self): ...
+class Slow:
+    def go(self): requests.get("u")
+class Asks:
+    def __init__(self): requests.get("u")
+class Called:
+    def __call__(self): requests.get("u")
+class Synced:
+    def __enter__(self): requests.get("u")
+    def __exit__(self, *a): requests.get("u")
+class Raw:
+    def __init__(self, raw): self.raw = raw
+    def go(self): requests.get("u")
+    def __enter__(self): return self.raw
+class Typed(Slow):
+    def __enter__(self: T) -> T: return self
+class Outer:
+    class Inner(Asks): ...
+    class Quick(Slow): ...
+class Query:
+    def where(self): return self
+    @classmethod
+    def new(cls): return cls()
+class Local(Query):
+    def run(self): ...
+class Remote(Query):
+    def run(self): requests.get("u")
+class Louder(Quick):
+    def go(self): requests.get("u")
+class Property:
+    @property
+    def x(self): return 1
+    @x.setter
+    def x(self, v): requests.get("u")
+class Makes:
+    kind = Called
+    asks = Asks
+    def make(self) -> Slow: ...
+class Mixin(Asks): ...
+class QuietAsks(Asks):
+    def __init__(self): ...
+class First(QuietAsks, Mixin): ...
+class FirstGo(Quick, Slow): ...
+@contextmanager
+def opened(): yield Synced()
+@contextmanager
+def opened_slow(): yield Slow()
+client = Slow()
+either = None or Slow()
+a = b = Slow()
+def make(): return Slow()
+def g1(): return make()
+def g2(): return g1()
+def g3(): return g2()
+def g4(): return g3()
+def g5(): return g4()
+async def slow(): requests.get("u")
+async def spawn(name, coroutine):
+    task = asyncio.create_task(coroutine)
+    return name, task
+async def run(name, coroutine):
+    task = asyncio.create_task(coroutine)
+    return await task
+def start(): return asyncio.get_running_loop().create_task(slow())
+"""
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Outer.Inner()",
+        "Remote().where().run()",
+        "Remote.new().run()",
+        "k = Asks; k()",
+        "Makes().asks()",
+        "class Local(Asks): ...\n    Local()",
+        "with Typed() as c: c.go()",
+        "with opened_slow() as c: c.go()",
+        "cm = opened_slow()\n    with cm as c: c.go()",
+        "x = y = Slow(); y.go()",
+        "a.go()",
+        "either.go()",
+        "g5().go()",
+        "def make(): return Slow()\n    make().go()",
+        "from slow import client as mine\n    mine.go()",
+        "await run(1, slow())",
+        "t = asyncio.create_task(slow())\n    if (await t).ok: ...",
+        "t = asyncio.create_task(slow())\n    return (await t).data.items",
+        "t = asyncio.create_task(slow())\n    if (await asyncio.wait_for(t, 3)).status == 200: ...",
+        "Louder().go()",
+    ],
+)
+def test_what_a_name_stands_for_is_followed(report, body: str):
+    app = f"from slow import *\nimport asyncio\nasync def f(session):\n    {body}"
+    [found] = report(app, slow=SLOW).violations
+    assert found.function == "f"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return [client.go() for client in others]",
+        "return {k: client.go() for k, (client, *_) in others}",
+        "try: ...\n    except E as client: client.go()",
+        "match others:\n        case [client]: client.go()",
+        "match others:\n        case {**client}: client.go()",
+        "from other import client\n    client.go()",
+        "import client\n    client.go()",
+        "def client(): ...\n    client.go()",
+        "def make(): return Quick()\n    make().go()",
+        "Slow = Quick\n    Slow().go()",
+        "Local().where().run()",
+        "Local.new().run()",
+        "Quick().go()",
+        "Quick.go(1)",
+        "First()",
+        "FirstGo().go()",
+        "Property().x",
+        "Makes().kind()",
+        "k = Called; k()",
+        "with Raw(1) as c: c.go()",
+        "with opened(): ...",
+        "await spawn(1, slow())",
+        "await spawn(name=1, coroutine=slow())",
+        "x = start()",
+    ],
+)
+def test_what_a_name_does_not_stand_for_is_not(report, body: str):
+    app = f"from slow import *\nasync def f(session, others):\n    {body}"
+    assert report(app, slow=SLOW).ok
+
+
+@pytest.mark.parametrize("params", ["*client", "**client", "client"])
+def test_a_parameter_hides_a_variable(report, params: str):
+    assert report(f"{SLOW}def f(session, {params}): client.go()").ok
+
+
+def test_an_import_in_a_function_is_only_its_own(report):
+    app = """
+def a():
+    from slow import make
+    make().go()
+def b(session):
+    from quick import make
+    make().go()
+def c(session):
+    from slow import make
+    make().go()
+"""
+    quick = "class Quick:\n    def go(self): ...\ndef make(): return Quick()"
+    assert only(report(app, slow=SLOW, quick=quick)).function == "c"
+
+
+def test_cls_is_a_class_only_as_a_first_parameter(report):
+    app = """
+import requests
+class Pool:
+    def __init__(self): requests.get("u")
+    {decorator}
+    def grow({params}, session):
+        {body}
+        cls()
+"""
+    grow = {"decorator": "", "params": "self", "body": "cls = session.kind"}
+    assert report(app.format(**grow)).ok
+    assert report(app.format(**grow | {"params": "self, cls", "body": ""})).ok
+    assert not report(app.format(decorator="@classmethod", params="cls", body="")).ok
+
+
+def test_super_is_typed_and_only_runs_when_called(report):
+    app = f"""{SLOW}
+class D(Makes):
+    def f(self, session): super().make().go()
+"""
+    assert only(report(app)).call == "super().make().go"
+    mine = "from redis import Redis\nclass Mine(Redis):\n    def f(self, session): return super().{}"
+    rule = dataclasses.replace(RULE, forbids=("redis.Redis",))
+    assert report(mine.format("timeout"), rule=rule).ok
+    assert not report(mine.format("get(1)"), rule=rule).ok
+
+
+def test_a_with_is_reported_once(report):
+    assert (
+        only(report(f"{SLOW}def f(session):\n    with Synced(): ...")).call
+        == "Synced()"
+    )
+
+
+def test_a_nested_class_does_not_hide_an_imported_one(report):
+    app = "from slow import Slow\nclass Config:\n    class Slow:\n        def go(self): ...\n"
+    assert not report(app + "def f(session, c: Slow): c.go()", slow=SLOW).ok
+
+
+def test_giving_an_object_a_function_does_not_run_it(report):
+    app = "import requests\ndef slow(): requests.get(1)\ndef f(session):\n"
+    app += "    box = Box(slow)\n    box.function = slow"
+    assert report(app).ok
+
+
+def test_generated_code_is_checked(report):
+    either = " or ".join(["a"] * 200_000)
+    assert report(f"def f(session, a):\n    x = {either}\n    x.go()").ok
+    chain = "B()" + ".go()" * 3_000
+    assert report(
+        f"class B:\n    def go(self): return self\ndef f(session): {chain}"
+    ).ok
+
+
+def test_a_module_that_nests_functions_has_variables(report):
+    app = f"{SLOW}found = make()\ndef outer():\n    def inner(): ...\ndef f(session): found.go()"
+    assert only(report(app)).call == "found.go"
+
+
+@pytest.mark.parametrize(
+    ("opened_by", "opened", "is_ok"),
+    [
+        ("*_session", "http_session()", True),
+        ("http_session", "http_session()", False),
+        ("*_session", "db_session()", False),
+        ("*_session", "http_session(), db_session()", False),
+        ("*_session", "db_session(), http_session()", False),
+    ],
+)
+def test_a_client_a_glob_matches_is_not_held(
+    report, opened_by: str, opened: str, is_ok: bool
+):
+    app = f"""
+import requests
+def http_session(): return requests.Session()
+def f():
+    with {opened} as s: requests.get("u")
+"""
+    rule = dataclasses.replace(opens((opened_by,)), forbids=unheld.HTTP)
+    assert (not report(app, rule=rule).violations) is is_ok
+
+
+def test_what_an_unknown_function_gives_does_not_spread(report):
+    app = f"""{SLOW}
+def get(url):
+    found = registry(url)
+    return found(url)
+class Holder:
+    client: Slow
+class Client:
+    @property
+    def client(self): return get(1)
+    def f(self, session): self.client.go()
+"""
+    assert only(report(app)).call == "self.client.go"
+
+
+MORE = f"""{SLOW}
+import typing
+class Base:
+    def save(self): ...
+class Audit(Base):
+    def save(self): super().save()
+class Saves(Base):
+    def save(self): requests.post("u")
+class Doc(Audit, Saves): ...
+class K1(Quick, Slow): ...
+class K2(Slow): ...
+class QuickFirst(K1, K2): ...
+class K3(Slow, Quick): ...
+class K4(Quick): ...
+class SlowFirst(K3, K4): ...
+class Reopens(Slow):
+    def __enter__(self): return super().__enter__()
+class AnyEnter(Slow):
+    def __enter__(self) -> typing.Any: return self
+class Parent:
+    kind = Asks
+    client = Slow()
+class Child(Parent):
+    kind = Quick
+    client = Property()
+def anything() -> typing.Any: return Slow()
+async def later(coroutine):
+    task = asyncio.create_task(coroutine)
+    task.add_done_callback(print)
+    return task
+async def direct(coroutine): return asyncio.create_task(coroutine)
+async def either(coroutine, background=False):
+    if background: asyncio.create_task(coroutine)
+    else: await coroutine
+async def waits(coroutine):
+    task = asyncio.create_task(coroutine)
+    await asyncio.wait({{task}})
+async def mixed(*coroutines, after):
+    await asyncio.gather(*coroutines)
+    asyncio.create_task(after)
+async def shifted(client=client, coroutine=None, after=None):
+    asyncio.create_task(after)
+    await coroutine
+class Spawns:
+    async def run(self, coroutine): asyncio.create_task(coroutine)
+class Waits(Spawns):
+    async def run(self, coroutine): await coroutine
+def starts(): return [asyncio.create_task(slow()) for _ in range(3)]
+def starts_one(x): return asyncio.create_task(slow()) if x else None
+kept = set()
+"""
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Doc().save()",
+        "SlowFirst().go()",
+        "with Reopens() as c: c.go()",
+        "with AnyEnter() as c: c.go()",
+        "anything().go()",
+        "from more import Quick as Q\n    x: Q = others; x.go()",
+        "return [client for client in client.go()]",
+        "await later(slow())",
+        "await direct(slow())",
+        "t = later(slow()); await t",
+        "await either(slow())",
+        "await waits(slow())",
+        "await mixed(slow(), after=None)",
+        "await shifted(None, slow())",
+        "r: Spawns = others; await r.run(slow())",
+        (
+            "try:\n        from fast import helper\n    except ImportError:\n"
+            "        def helper(): client.go()\n    helper()"
+        ),
+        "try: import requests\n    except ImportError: requests = None\n    requests.get(1)",
+    ],
+)
+def test_what_may_run_is_followed(report, body: str):
+    app = f"from more import *\nasync def f(session, others):\n    {body}"
+    assert "f" in {found.function for found in report(app, more=MORE).violations}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "QuickFirst().go()",
+        "Child().kind()",
+        "Child().client.go()",
+        "x = later(slow())",
+        "await mixed(after=slow())",
+        "await shifted(after=slow())",
+        "s = Spawns(); await s.run(slow())",
+        "x = starts()",
+        "x = starts_one(1)",
+    ],
+)
+def test_what_cannot_run_is_not(report, body: str):
+    app = f"from more import *\nasync def f(session, others):\n    {body}"
+    assert report(app, more=MORE).ok
+
+
+def test_a_task_that_is_only_kept_is_not_waited_for(report):
+    app = f"""{MORE}
+def f(session):
+    task = asyncio.create_task(slow())
+    kept.add(task)
+    task.add_done_callback(kept.discard)
+"""
+    assert report(app).ok
+
+
+def test_an_optional_parameter_may_be_of_a_class_below(report):
+    app = f"""{SLOW}
+def f(session, client=None):
+    if client is None:
+        client = Quick()
+    client.go()
+"""
+    assert only(report(app)).via[0] == "Louder.go"
+
+
+def test_a_nested_function_has_its_own_variables(report):
+    app = f"""{SLOW}
+def outer():
+    client = Slow()
+    def f(session):
+        {{}}client = Quick(1)
+        client.go()
+"""
+    assert report(app.format("")).ok
+    assert not report(app.format("nonlocal client; ")).ok
+
+
+def test_an_import_in_a_function_says_nothing_elsewhere(report):
+    app = "def a():\n    from slow import make as open\n    open().go()\n"
+    app += "def f(session): open().go()"
+    assert report(app, slow=SLOW).ok
+
+
+def test_the_last_star_import_wins(report):
+    quick = "def go(): ..."
+    slow = "import requests\ndef go(): requests.get(1)"
+    app = "from {} import *\nfrom {} import *\ndef f(session): go()"
+    assert report(app.format("a", "b"), a=slow, b=quick).ok
+    assert not report(app.format("b", "a"), a=slow, b=quick).ok
+
+
+@pytest.mark.parametrize("call", ["Asks()", "client.go()"])
+def test_an_import_with_a_fallback_is_followed(report, call: str):
+    app = (
+        "try: from slow import Asks, client\nexcept ImportError: Asks = client = None\n"
+    )
+    assert not report(app + f"def f(session): {call}", slow=SLOW).ok
+
+
+def test_a_lock_that_has_a_forbidden_method_is_held(report):
+    app = "from db import Session\ndef write_session() -> Session: ...\n"
+    app += "def f():\n    with write_session() as s: s.refresh(1)"
+    held = unheld.Held("tx", opened_by=("*_session",))
+    assert not report(app, rule=unheld.Rule("r", held, ("Session.refresh",))).ok
+
+
+def test_cls_may_be_a_class_below(report):
+    app = """
+import requests
+class Base:
+    @classmethod
+    def create(cls, session): return cls()
+class Sub(Base):
+    def __init__(self): requests.get("u")
+"""
+    assert only(report(app)).via[0] == "Sub.__init__"
