@@ -145,7 +145,8 @@ enter an object, if the class of the value is known. unheld takes it from:
 - what a function without an annotation returns: `def client(): return Client()`
 
 A method called on a value may also be the one a subclass overrides it with, unless the value was
-just built.
+just built. An inherited method runs as the class it was called on: if `Note.delete()` comes from
+`Base` and calls `self.remove()`, that is the one `Note` has, and not `Room`'s.
 
 An HTTP client is not held while it makes its own requests: `*_session` in `opened_by` does not mean
 `with http_session() as client`, if the rule forbids the requests of what it opens. A name without a
@@ -185,8 +186,7 @@ you fix must leave the file. From Python, pass their `key` to `Report.accept`.
 ## Limitations
 
 unheld does not evaluate conditions: a call counts even if a setting, an argument or an earlier check
-keeps it from running there. Give the function an exception if so. A method inherited by several
-classes may also be followed into an override of another of them.
+keeps it from running there. Give the function an exception if so.
 
 It does not see:
 

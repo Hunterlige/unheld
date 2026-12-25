@@ -1817,3 +1817,73 @@ class Sub(Base):
     def __init__(self): requests.get("u")
 """
     assert only(report(app)).via[0] == "Sub.__init__"
+
+
+INHERITED = """
+import requests
+
+class Base:
+    def delete(self): return self._delete(lambda one: self.remove(one))
+    def _delete(self, remove): return remove(self)
+    def remove(self, one): ...
+class Room(Base):
+    def remove(self, one): requests.get("u")
+class Note(Base):
+    def remove(self, one): ...
+class Big(Room): ...
+class Sticky(Note): ...
+
+def f(session, one: {cls}): one.delete()
+"""
+
+
+@pytest.mark.parametrize(
+    ("cls", "is_found"),
+    [
+        ("Base", True),
+        ("Room", True),
+        ("Big", True),
+        ("Note", False),
+        ("Sticky", False),
+    ],
+)
+def test_an_inherited_method_runs_as_the_class_it_is_called_on(report, cls, is_found):
+    found = report(INHERITED.format(cls=cls))
+    assert any(one.function == "f" for one in found.violations) is is_found
+
+
+@pytest.mark.parametrize(("cls", "is_found"), [("Loud", True), ("Quiet", False)])
+def test_super_runs_as_the_class_it_is_called_on(report, cls, is_found):
+    app = f"""
+import requests
+
+class Base:
+    def save(self): self.after()
+    def after(self): ...
+class Quiet(Base):
+    def save(self): super().save()
+class Loud(Base):
+    def save(self): super().save()
+    def after(self): requests.get("u")
+
+def f(session, one: {cls}): one.save()
+"""
+    assert report(app).ok is not is_found
+
+
+def test_a_class_that_is_built_runs_its_own_hooks(report):
+    app = """
+import requests
+
+class Base:
+    def __init__(self): self.setup()
+    def setup(self): ...
+class Slow(Base):
+    def setup(self): requests.get("u")
+class Fast(Base): ...
+
+def f(session): Fast()
+def g(session): Slow()
+def h(session): Base()
+"""
+    assert [one.function for one in report(app).violations] == ["g"]

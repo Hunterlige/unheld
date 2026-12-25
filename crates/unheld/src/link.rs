@@ -56,6 +56,23 @@ const MAX_TYPES: usize = 64;
 const MAX_ABOVE: usize = 1_000;
 type Locals = FxHashMap<Sym, TypeSet>;
 
+/// What a method is called on: a class, and whether it is not one below it.
+type On = (Sym, bool);
+
+/// A function that a call may run, and what it is called on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Target {
+    key: Key,
+    /// None for the class that defines it, or one below.
+    on: Option<On>,
+}
+
+impl Target {
+    fn own(key: Key) -> Self {
+        Target { key, on: None }
+    }
+}
+
 /// A function, by file and by scope in it.
 #[derive(Clone, Copy, Debug)]
 struct At {
@@ -568,24 +585,41 @@ impl<'f> Tree<'f> {
         line.filter_map(|above| self.methods.get(&(*above, name)).copied()).next()
     }
 
-    /// The methods `super()` in a class stands for: what it inherits, or what a class below it has
-    /// next from another base.
-    fn supers(&self, class: Sym, name: Sym) -> SmallVec<[Key; 2]> {
-        let mut found: SmallVec<[Key; 2]> = self.above(class, name).into_iter().collect();
-        if self.definers.contains_key(&name) {
-            for below in self.below(class).into_iter().flatten() {
-                let after = self.line(below).iter().skip_while(|one| **one != class).skip(1);
-                let next = after.filter_map(|one| self.methods.get(&(*one, name))).next();
-                if let Some(next) = next
-                    && !found.contains(next)
-                {
-                    found.push(*next);
-                }
+    /// The method a class has next after another one above it.
+    fn after(&self, class: Sym, above: Sym, name: Sym) -> Option<Key> {
+        let after = self.line(&class).iter().skip_while(|one| **one != above).skip(1);
+        after.filter_map(|one| self.methods.get(&(*one, name)).copied()).next()
+    }
+
+    /// The methods `super()` in a class stands for when called on another: what that one has next,
+    /// or what a class below it has next from another base.
+    fn supers(&self, class: Sym, on: On, name: Sym) -> SmallVec<[Target; 2]> {
+        let mut found = SmallVec::new();
+        if !self.definers.contains_key(&name) {
+            return found;
+        }
+        let next = self.after(on.0, class, name);
+        found.extend(next.map(|key| self.target(key, on)));
+        let mut others: SmallVec<[Key; 2]> = SmallVec::new();
+        for below in self.below(on.0).filter(|_| !on.1).into_iter().flatten() {
+            if let Some(key) = self.after(*below, class, name)
+                && Some(key) != next
+                && !others.contains(&key)
+            {
+                others.push(key);
             }
         }
         // In the same order on each run.
-        found.sort_unstable();
+        others.sort_unstable();
+        found.extend(others.into_iter().map(Target::own));
         found
+    }
+
+    /// A method, called on a class that has it.
+    fn target(&self, key: Key, (class, is_exact): On) -> Target {
+        let is_exact = is_exact && self.subclasses.contains_key(&class);
+        let is_own = self.scope(self.defined_by[key as usize][0]).cls == Some(class);
+        Target { key, on: (!is_own || is_exact).then_some((class, is_exact)) }
     }
 
     /// What calling a function gives, on a value or a class if it is a method.
@@ -822,7 +856,7 @@ type Hits = SmallVec<[Sym; 2]>;
 /// What one read reaches.
 #[derive(Default)]
 struct Reached {
-    keys: SmallVec<[Key; 4]>,
+    targets: SmallVec<[Target; 4]>,
     /// The rules that forbid it outright, as a call out of the tree.
     outside: Mask,
     hits: Hits,
@@ -834,9 +868,11 @@ struct Reader<'t, 'f> {
     index: u32,
     file: &'f FileFacts,
     /// Keys of a method by the class it is called on.
-    calls: FxHashMap<(Sym, Sym), SmallVec<[Key; 2]>>,
-    /// And of one called on `super()` in a class.
-    supers: FxHashMap<(Sym, Sym), SmallVec<[Key; 2]>>,
+    calls: FxHashMap<(Sym, Sym), SmallVec<[Target; 2]>>,
+    /// And of one called on `super()` in a class, by what that is called on.
+    supers: FxHashMap<(Sym, On, Sym), SmallVec<[Target; 2]>>,
+    /// What the method being read is called on, if not simply its own class.
+    on: Option<On>,
     /// The function `locals` last read, and the types of its nodes.
     scope: u32,
     known: FxHashMap<u32, TypeSet>,
@@ -850,6 +886,7 @@ impl<'t, 'f> Reader<'t, 'f> {
             file: &tree.files[index as usize],
             calls: FxHashMap::default(),
             supers: FxHashMap::default(),
+            on: None,
             scope: UNKNOWN,
             known: FxHashMap::default(),
         }
@@ -883,7 +920,7 @@ impl<'t, 'f> Reader<'t, 'f> {
             locals.insert(param.name, values(file.types(param.types)).collect());
         }
         if let Some(cls) = scope.cls {
-            let own = Type { is_own: true, ..Type::value(cls) };
+            let own = self.own(cls);
             locals.insert(sym("self"), SmallVec::from_slice(&[own]));
             if scope.is_method && scope.params.first().is_some_and(|first| first.name == sym("cls"))
             {
@@ -918,6 +955,12 @@ impl<'t, 'f> Reader<'t, 'f> {
         }
         self.known.clear();
         locals
+    }
+
+    /// What `self` is in a method of a class.
+    fn own(&self, cls: Sym) -> Type {
+        let (class, is_exact) = self.on.unwrap_or((cls, false));
+        Type { is_exact, is_own: true, ..Type::value(class) }
     }
 
     /// The types of what entering a value gives, which is itself if nothing says otherwise.
@@ -1054,7 +1097,7 @@ impl<'t, 'f> Reader<'t, 'f> {
             && (*name == sym("__enter__") || *name == sym("__aenter__"))
             && let Some(cls) = self.file.scopes.get(self.scope as usize).and_then(|scope| scope.cls)
         {
-            found.push(Type { is_own: true, ..Type::value(cls) });
+            found.push(self.own(cls));
         }
     }
 
@@ -1088,9 +1131,9 @@ impl<'t, 'f> Reader<'t, 'f> {
                 } else if let Node::Super = self.file.nodes[owner as usize] {
                     let cls = self.file.scopes.get(self.scope as usize).and_then(|scope| scope.cls);
                     if let Some(cls) = cls
-                        && let Some(key) = tree.above(cls, name)
+                        && let own = self.own(cls)
+                        && let Some(key) = tree.after(own.class, cls, name)
                     {
-                        let own = Type { is_own: true, ..Type::value(cls) };
                         found.push((key, Some(own)));
                     }
                     NO_KEY
@@ -1130,7 +1173,7 @@ impl<'t, 'f> Reader<'t, 'f> {
                 let name = tree.scope(tree.defined_by[*key as usize][0]).name;
                 let mut every = SmallVec::new();
                 self.method(on, name, &mut every);
-                every.iter().all(|key| spawns(*key, Some(on)))
+                every.iter().all(|target: &Target| spawns(target.key, Some(on)))
             })
     }
 
@@ -1223,14 +1266,37 @@ impl<'t, 'f> Reader<'t, 'f> {
     }
 
     /// Adds the methods a call on a value may run.
-    fn method(&mut self, on: Type, name: Sym, found: &mut SmallVec<[Key; 4]>) {
+    fn method(&mut self, on: Type, name: Sym, found: &mut SmallVec<[Target; 4]>) {
         let tree = self.tree;
+        let own = |key: Key| tree.target(key, (on.class, on.is_exact));
         if on.is_exact {
-            found.extend(tree.nearest(on.class, name));
+            found.extend(tree.nearest(on.class, name).map(own));
         } else {
             let known = self.calls.entry((on.class, name));
-            found.extend_from_slice(known.or_insert_with(|| tree.dispatched(on.class, name)));
+            found.extend_from_slice(known.or_insert_with(|| {
+                let nearest = tree.nearest(on.class, name);
+                let keys = tree.dispatched(on.class, name).into_iter();
+                keys.map(|key| if Some(key) == nearest { own(key) } else { Target::own(key) })
+                    .collect()
+            }));
         }
+    }
+
+    /// What a function reaches when called on a class.
+    fn edges(&mut self, scope: u32, on: Option<On>, id: Key) -> Edges {
+        self.on = on;
+        let locals = self.locals(scope);
+        let at = At { file: self.index, scope };
+        let (mut targets, mut outside, mut hits) = (Vec::new(), 0, Hits::new());
+        for read in self.file.refs(scope, self.file.scopes[scope as usize].refs) {
+            let reached = self.reached(read, scope, &locals);
+            targets.extend_from_slice(&reached.targets);
+            outside |= reached.outside;
+            hits.extend(reached.hits);
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        Edges { at, id, on, targets, ids: Vec::new(), outside, hits }
     }
 
     fn reached(&mut self, read: &Ref, scope: u32, locals: &Locals) -> Reached {
@@ -1241,11 +1307,11 @@ impl<'t, 'f> Reader<'t, 'f> {
                 match one.kind {
                     Kind::Class => {
                         for name in ["__init__", "__post_init__", "__new__"] {
-                            self.method(one, sym(name), &mut reached.keys);
+                            self.method(one, sym(name), &mut reached.targets);
                         }
                     }
                     // `self.scorer(x)`, if it is not a method.
-                    Kind::Value => self.method(one, sym("__call__"), &mut reached.keys),
+                    Kind::Value => self.method(one, sym("__call__"), &mut reached.targets),
                     Kind::Context => {}
                 }
             }
@@ -1258,9 +1324,10 @@ impl<'t, 'f> Reader<'t, 'f> {
                 if let Node::Super = self.file.nodes[owner as usize] {
                     let cls = self.file.scopes[scope as usize].cls;
                     let Some(cls) = cls else { return reached };
-                    let supers = self.supers.entry((cls, attr));
-                    let supers = supers.or_insert_with(|| tree.supers(cls, attr));
-                    reached.keys.extend_from_slice(supers);
+                    let on = self.on.unwrap_or((cls, false));
+                    let supers = self.supers.entry((cls, on, attr));
+                    let supers = supers.or_insert_with(|| tree.supers(cls, on, attr));
+                    reached.targets.extend_from_slice(supers);
                     if read.called {
                         for base in tree.bases.get(&cls).into_iter().flatten() {
                             reached.outside |= tree.class_mask(*base, attr, &mut reached.hits);
@@ -1272,7 +1339,7 @@ impl<'t, 'f> Reader<'t, 'f> {
                     let cls = self.file.scopes[scope as usize].cls;
                     for on in self.possible_types(owner, cls, locals) {
                         if on.kind != Kind::Context {
-                            self.method(on, attr, &mut reached.keys);
+                            self.method(on, attr, &mut reached.targets);
                         }
                     }
                 }
@@ -1286,18 +1353,18 @@ impl<'t, 'f> Reader<'t, 'f> {
                     if let Some(origin) = tree.modules.get(&origin) {
                         let key = tree.function(*origin, attr);
                         if key != NO_KEY {
-                            reached.keys.push(key);
+                            reached.targets.push(Target::own(key));
                         }
                     }
                 }
             }
             Node::Name(name) => {
                 if let Some(key) = self.nested(scope, name) {
-                    reached.keys.push(key);
+                    reached.targets.push(Target { key, on: self.on });
                 } else if !locals.contains_key(&name) {
                     let key = tree.function(self.index, name);
                     if key != NO_KEY {
-                        reached.keys.push(key);
+                        reached.targets.push(Target::own(key));
                     }
                     if read.called
                         && let Some(binding) = self.file.bindings.get(&name)
@@ -1314,8 +1381,8 @@ impl<'t, 'f> Reader<'t, 'f> {
             reached.outside = 0;
         }
         if read.idle || read.value || is_spawned {
-            reached.keys.retain(|key| {
-                tree.defined_by[*key as usize].iter().any(|at| {
+            reached.targets.retain(|target| {
+                tree.defined_by[target.key as usize].iter().any(|at| {
                     let scope = tree.scope(*at);
                     scope.is_property || (read.called && !scope.is_async)
                 })
@@ -1402,9 +1469,114 @@ impl<'t, 'f> Reader<'t, 'f> {
 /// What a function's body reaches.
 struct Edges {
     at: At,
-    keys: Vec<Key>,
+    /// What it is, in `Graph`.
+    id: Key,
+    on: Option<On>,
+    targets: Vec<Target>,
+    /// The ids of `targets`.
+    ids: Vec<Key>,
     outside: Mask,
     hits: Hits,
+}
+
+/// More functions by what they are called on than there are, unless code is generated.
+const MAX_TARGETS: usize = 200_000;
+
+/// What each function reaches.
+struct Graph {
+    edges: Vec<Edges>,
+    /// The ids of methods by what they are called on. Those of functions are their keys.
+    ids: FxHashMap<Target, Key>,
+    /// The key of each id.
+    keys: Vec<Key>,
+}
+
+impl Graph {
+    fn new(tree: &Tree<'_>, seeds: &[Vec<Key>]) -> Self {
+        let mut edges: Vec<Edges> = (0..tree.files.len() as u32)
+            .into_par_iter()
+            .flat_map_iter(|index| {
+                let mut reader = Reader::new(tree, index);
+                (0..reader.file.scopes.len() as u32)
+                    .map(|scope| {
+                        let id = tree.keys[index as usize][scope as usize];
+                        reader.edges(scope, None, id)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let count = tree.defined_by.len();
+        for edge in &mut edges {
+            edge.ids = edge.targets.iter().map(|target| target.key).collect();
+        }
+        // What a method reaches on one class it also does on them all, so only what reaches a
+        // forbidden call is worth telling apart.
+        let mut reaches = vec![false; count];
+        let calls = edges.iter().filter(|edge| edge.outside != 0).map(|edge| edge.id);
+        let mut next: Vec<Key> = seeds.iter().flatten().copied().chain(calls).collect();
+        let dependents = Dependents::new(&edges, count);
+        while let Some(key) = next.pop() {
+            if !std::mem::replace(&mut reaches[key as usize], true) {
+                next.extend(dependents.of(key).iter().map(|edge| edges[*edge as usize].id));
+            }
+        }
+
+        edges.par_iter_mut().for_each(|edge| {
+            edge.targets.retain(|target| reaches[target.key as usize]);
+        });
+
+        let reaches = &reaches;
+        let mut graph =
+            Graph { edges, ids: FxHashMap::default(), keys: (0..count as Key).collect() };
+        let mut start = 0;
+        while start < graph.edges.len() {
+            let targets = graph.edges[start..].iter().flat_map(|edge| &edge.targets);
+            let is_new = |target: &&Target| target.on.is_some() && !graph.ids.contains_key(target);
+            let mut found: Vec<Target> = targets.filter(is_new).copied().collect();
+            // In the same order on each run, and each file's together.
+            found.sort_unstable();
+            found.dedup();
+            found.truncate(MAX_TARGETS.saturating_sub(graph.ids.len()));
+            start = graph.edges.len();
+            let first = graph.keys.len() as Key;
+            for (target, id) in found.iter().zip(first..) {
+                graph.ids.insert(*target, id);
+                graph.keys.push(target.key);
+            }
+            let bodies: Vec<(At, Target, Key)> = found
+                .iter()
+                .zip(first..)
+                .flat_map(|(target, id)| {
+                    let bodies = &tree.defined_by[target.key as usize];
+                    bodies.iter().map(move |at| (*at, *target, id))
+                })
+                .collect();
+            let read = bodies.par_chunk_by(|one, other| one.0.file == other.0.file);
+            let read = read.flat_map_iter(|bodies| {
+                let mut reader = Reader::new(tree, bodies[0].0.file);
+                let read = bodies.iter().map(move |(at, target, id)| {
+                    let mut edges = reader.edges(at.scope, target.on, *id);
+                    edges.targets.retain(|target| reaches[target.key as usize]);
+                    edges
+                });
+                read.collect::<Vec<_>>()
+            });
+            let read: Vec<Edges> = read.collect();
+            graph.edges.extend(read);
+        }
+        let mut edges = std::mem::take(&mut graph.edges);
+        edges.par_iter_mut().for_each(|edge| {
+            edge.ids = edge.targets.iter().map(|target| graph.id(target)).collect();
+            edge.ids.sort_unstable();
+            edge.ids.dedup();
+        });
+        graph.edges = edges;
+        graph
+    }
+
+    fn id(&self, target: &Target) -> Key {
+        self.ids.get(target).copied().unwrap_or(target.key)
+    }
 }
 
 pub(crate) fn link(files: &mut [FileFacts], config: &Config, rules: &[Rule]) -> Linked {
@@ -1418,46 +1590,19 @@ pub(crate) fn link(files: &mut [FileFacts], config: &Config, rules: &[Rule]) -> 
     tree.forbid_attrs();
     let tree = tree;
 
-    let edges: Vec<Edges> = (0..files.len() as u32)
-        .into_par_iter()
-        .flat_map_iter(|index| {
-            let mut reader = Reader::new(&tree, index);
-            (0..reader.file.scopes.len() as u32)
-                .map(|scope| {
-                    let locals = reader.locals(scope);
-                    let mut edges = Edges {
-                        at: At { file: index, scope },
-                        keys: Vec::new(),
-                        outside: 0,
-                        hits: Hits::new(),
-                    };
-                    let range = reader.file.scopes[scope as usize].refs;
-                    for read in reader.file.refs(scope, range) {
-                        let reached = reader.reached(read, scope, &locals);
-                        edges.keys.extend_from_slice(&reached.keys);
-                        edges.outside |= reached.outside;
-                        edges.hits.extend(reached.hits);
-                    }
-                    edges.keys.sort_unstable();
-                    edges.keys.dedup();
-                    edges
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-
-    let dependents = Dependents::new(&edges, tree.defined_by.len());
+    let graph = Graph::new(&tree, &seeds);
+    let dependents = Dependents::new(&graph.edges, graph.keys.len());
     let per_rule: Vec<Linked> = rules
         .par_iter()
         .enumerate()
-        .map(|(index, rule)| check(&tree, &dependents, &edges, index, rule, &seeds[index]))
+        .map(|(index, rule)| check(&tree, &dependents, &graph, index, rule, &seeds[index]))
         .collect();
     for mut one in per_rule {
         linked.violations.append(&mut one.violations);
         linked.stale.append(&mut one.stale);
         linked.coverage.append(&mut one.coverage);
     }
-    let hits: FxHashSet<Sym> = edges.iter().flat_map(|edge| &edge.hits).copied().collect();
+    let hits: FxHashSet<Sym> = graph.edges.iter().flat_map(|edge| &edge.hits).copied().collect();
     for (entry, path) in called {
         if !hits.contains(&path) {
             let named = &config.forbidden[entry];
@@ -1640,7 +1785,7 @@ struct Dependents {
 impl Dependents {
     fn new(edges: &[Edges], keys: usize) -> Self {
         let mut starts = vec![0u32; keys + 1];
-        for key in edges.iter().flat_map(|edge| &edge.keys) {
+        for key in edges.iter().flat_map(|edge| &edge.ids) {
             starts[*key as usize + 1] += 1;
         }
         for index in 0..keys {
@@ -1649,7 +1794,7 @@ impl Dependents {
         let mut next = starts.clone();
         let mut packed = vec![0u32; starts[keys] as usize];
         for (index, edge) in edges.iter().enumerate() {
-            for key in &edge.keys {
+            for key in &edge.ids {
                 packed[next[*key as usize] as usize] = index as u32;
                 next[*key as usize] += 1;
             }
@@ -1684,12 +1829,13 @@ struct Reaches {
 fn check(
     tree: &Tree<'_>,
     dependents: &Dependents,
-    edges: &[Edges],
+    graph: &Graph,
     rule_index: usize,
     rule: &Rule,
     seeds: &[Key],
 ) -> Linked {
     let bit = 1 << rule_index;
+    let edges = &graph.edges;
     let mut excepted = FxHashMap::<(u32, u32), usize>::default();
     let mut exceptions = vec![(false, false); rule.exceptions.len()];
     for (index, name) in rule.exceptions.iter().enumerate() {
@@ -1708,25 +1854,31 @@ fn check(
         }
     }
     let is_excepted = |at: At| excepted.get(&(at.file, at.scope)).copied();
-    let key_of = |at: At| tree.keys[at.file as usize][at.scope as usize];
 
     // Exceptions that keep a call from being followed, with the function they are for.
     let mut blocked = Vec::<(usize, Key)>::new();
-    let size = tree.defined_by.len();
+    let size = graph.keys.len();
     let mut reach = Reaches { how: vec![Reach::No; size], steps: vec![0; size] };
     let mut to_visit = VecDeque::new();
-    for key in seeds {
-        match tree.defined_by[*key as usize].iter().find_map(|at| is_excepted(*at)) {
-            Some(exception) => blocked.push((exception, *key)),
+    // Each method a rule names, whatever it is called on.
+    let mut named = vec![false; tree.defined_by.len()];
+    seeds.iter().for_each(|key| named[*key as usize] = true);
+    let ids = (0..size as Key).filter(|id| named[graph.keys[*id as usize] as usize]);
+    for key in ids {
+        match tree.defined_by[graph.keys[key as usize] as usize]
+            .iter()
+            .find_map(|at| is_excepted(*at))
+        {
+            Some(exception) => blocked.push((exception, key)),
             None => {
-                reach.how[*key as usize] = Reach::Named;
-                to_visit.push_back(*key);
+                reach.how[key as usize] = Reach::Named;
+                to_visit.push_back(key);
             }
         }
     }
     for (index, edge) in edges.iter().enumerate() {
         if edge.outside & bit != 0 {
-            let key = key_of(edge.at);
+            let key = edge.id;
             if let Some(exception) = is_excepted(edge.at) {
                 blocked.push((exception, key));
             } else if reach.how[key as usize] == Reach::No {
@@ -1737,8 +1889,7 @@ fn check(
     }
     while let Some(key) = to_visit.pop_front() {
         for index in dependents.of(key) {
-            let at = edges[*index as usize].at;
-            let dependent = key_of(at);
+            let Edges { at, id: dependent, .. } = edges[*index as usize];
             if let Some(exception) = is_excepted(at) {
                 blocked.push((exception, dependent));
             } else if reach.how[dependent as usize] == Reach::No {
@@ -1759,7 +1910,7 @@ fn check(
             if !known.contains(&exception) {
                 known.push(exception);
                 let callers = dependents.of(key).iter();
-                to_visit.extend(callers.map(|index| key_of(edges[*index as usize].at)));
+                to_visit.extend(callers.map(|index| edges[*index as usize].id));
             }
         }
     }
@@ -1772,7 +1923,9 @@ fn check(
     }
     let found: Vec<Found> = edges
         .par_iter()
-        .filter(|edge| tree.scope(edge.at).holds.iter().any(|hold| hold.mask & bit != 0))
+        .filter(|edge| {
+            edge.on.is_none() && tree.scope(edge.at).holds.iter().any(|hold| hold.mask & bit != 0)
+        })
         .map(|edge| {
             let at = edge.at;
             let mut found = Found::default();
@@ -1797,25 +1950,26 @@ fn check(
                         continue;
                     }
                     let reached = reader.reached(read, at.scope, &locals);
-                    for key in &reached.keys {
+                    let ids: SmallVec<[Key; 4]> =
+                        reached.targets.iter().map(|target| graph.id(target)).collect();
+                    for key in &ids {
                         found.needed.extend(spared.get(key).into_iter().flatten());
                     }
                     if read.called && !read.entered {
                         found.coverage.calls += 1;
-                        let is_lost = reached.keys.is_empty()
+                        let is_lost = ids.is_empty()
                             && reached.outside == 0
                             && reader.is_unresolved(read, at.scope, &locals);
                         found.coverage.unresolved += usize::from(is_lost);
                     }
-                    let nearest = reached
-                        .keys
+                    let nearest = ids
                         .iter()
                         .filter(|key| reach.how[**key as usize] != Reach::No)
                         .min_by_key(|key| reach.steps[**key as usize]);
                     let via = if reached.outside & bit != 0 {
                         Vec::new()
                     } else if let Some(key) = nearest {
-                        path(tree, edges, &reach, *key, bit)
+                        path(tree, graph, &reach, *key, bit)
                     } else {
                         continue;
                     };
@@ -1863,13 +2017,8 @@ fn check(
 }
 
 /// The functions from `key` to the forbidden call, which comes last.
-fn path(
-    tree: &Tree<'_>,
-    edges: &[Edges],
-    reach: &Reaches,
-    mut key: Key,
-    bit: Mask,
-) -> Vec<RawStep> {
+fn path(tree: &Tree<'_>, graph: &Graph, reach: &Reaches, mut key: Key, bit: Mask) -> Vec<RawStep> {
+    let edges = &graph.edges;
     let mut steps = Vec::new();
     let step = |at: At| RawStep::Function { file: at.file as usize, scope: at.scope as usize };
     loop {
@@ -1879,9 +2028,10 @@ fn path(
                 key = next;
             }
             Reach::Outside(edge) => {
-                let at = edges[edge as usize].at;
+                let Edges { at, on, .. } = edges[edge as usize];
                 steps.push(step(at));
                 let mut reader = Reader::new(tree, at.file);
+                reader.on = on;
                 let locals = reader.locals(at.scope);
                 let range = tree.scope(at).refs;
                 let call = reader
@@ -1895,7 +2045,7 @@ fn path(
                 return steps;
             }
             Reach::No | Reach::Named => {
-                steps.push(step(tree.defined_by[key as usize][0]));
+                steps.push(step(tree.defined_by[graph.keys[key as usize] as usize][0]));
                 return steps;
             }
         }
