@@ -656,7 +656,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "unheld"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rayon",
  "ruff_python_ast",
@@ -669,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "unheld-python"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mimalloc",
  "pyo3",
