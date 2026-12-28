@@ -9,7 +9,7 @@ Finds slow calls made while something meant to be held briefly is held, such as 
 request made inside a database transaction. You write the rules, and it follows calls
 through functions, methods and imports to the one that breaks them.
 
-- ⚡️ Checks Home Assistant's 11,206 files in 0.36 s, 11x faster than Python parses them
+- ⚡️ Checks Home Assistant's 11,206 files in 0.37 s, 10x faster than Python parses them
 - 🔎 Finds calls made indirectly, and prints the path to each
 - 🧩 Rules for anything held by `with`, `async with` or a decorator: transactions, locks, timeouts
 - 🪶 A Rust core, installable via pip, with no Python dependencies

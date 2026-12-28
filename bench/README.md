@@ -15,8 +15,8 @@ Median of 5 hyperfine runs on an Apple M4 Max (14 cores), Python 3.14:
 
 | | time | memory |
 |---|---:|---:|
-| `ast.parse` | 4.01 s | 80 MiB |
-| unheld | 0.36 s (11×) | 210 MiB |
+| `ast.parse` | 3.71 s | 75 MiB |
+| unheld | 0.37 s (10×) | 375 MiB |
 
 unheld reads files in parallel and `parse.py` does not, so a CI runner with fewer cores
 will see a smaller speedup.
